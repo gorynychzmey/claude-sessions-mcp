@@ -10,7 +10,7 @@ import { defaultDiscoveryDeps } from "./discovery.js";
 import { fileRegistry } from "./registry.js";
 import {
   ALLOWED_PERMISSION_MODES, archiveSession, deleteSession, listInstances, listSessions,
-  readSession, sendMessage, spawnSession, unarchiveSession, waitForIdle, type ToolDeps,
+  readSession, sendMessage, setModel, spawnSession, unarchiveSession, waitForIdle, type ToolDeps,
 } from "./tools.js";
 
 export interface ServerConfig {
@@ -80,6 +80,11 @@ export function buildServer(deps: ToolDeps): McpServer {
     description: "Send a message to a live session, as if typed by its user.",
     inputSchema: { session_id: z.string(), text: z.string() },
   }, async (args) => asJson(await sendMessage(deps, args)));
+
+  server.registerTool("set_model", {
+    description: "Switch the model of a live session; takes effect from its next turn and starts none. Only when the user asked for it. The next turn re-reads the whole conversation without the prompt cache.",
+    inputSchema: { session_id: z.string(), model: z.string().min(1) },
+  }, async (args) => asJson(await setModel(deps, args)));
 
   server.registerTool("read_session", {
     description: "Recent events of a session, condensed to the conversation. Pass verbose for the machinery, cursor to continue.",

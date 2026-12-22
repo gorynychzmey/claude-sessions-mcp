@@ -65,6 +65,25 @@ describe("SessionsApi", () => {
     });
   });
 
+  it("posts a control request as a control_request event", async () => {
+    const fetchImpl = vi.fn(async () => json({}));
+    const api = new SessionsApi({ token, fetchImpl: fetchImpl as unknown as typeof fetch });
+
+    await api.postControlRequest("s-1", "rid-1", { subtype: "set_model", model: "claude-opus-5-6" });
+
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.anthropic.com/v1/code/sessions/s-1/events");
+    expect(JSON.parse(init.body as string)).toEqual({
+      events: [{
+        event_type: "control_request",
+        payload: {
+          type: "control_request", request_id: "rid-1", uuid: expect.any(String),
+          request: { subtype: "set_model", model: "claude-opus-5-6" },
+        },
+      }],
+    });
+  });
+
   it("reconnects a session to its bridge on the environments API with its beta", async () => {
     const fetchImpl = vi.fn(async () => json({ environment_id: "env-1" }));
     const api = new SessionsApi({ token, fetchImpl: fetchImpl as unknown as typeof fetch });

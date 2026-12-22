@@ -108,6 +108,15 @@ It prints a JSON report (`reattached`, `failed`) and exits non-zero only when
 the bridge never appeared. `send_message` does the same for the one session it
 writes to, when that session has no worker (`reattached: true` in its result).
 
+### Switching a session's model
+
+`set_model` changes the model of a live session, effective from its next turn.
+It sends the `set_model` control request the Claude apps send: `/model` posted
+as a message reaches the session as plain text and does nothing. No turn is
+started, and success is reported only once the session's worker confirms, so an
+unknown model or a session without a worker is an error. The first turn on the
+new model reads the whole conversation without the prompt cache.
+
 ### Scheduled task runs
 
 `claude-sessions run <instance>--<task>` runs one task from the project's

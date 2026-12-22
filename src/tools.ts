@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { ApiError, type SessionsApi } from "./api.js";
 import { discoverInstances, type DiscoveryDeps } from "./discovery.js";
 import { SERVER_TAG, condenseEvents, toSummary, toTurnResult } from "./sessions.js";
@@ -248,6 +249,53 @@ export async function sendMessage(
   if (!detached(session) || !session.environment_id) return { delivered: true, reattached: false };
   await deps.api.reconnectSession(session.environment_id, args.session_id);
   return { delivered: true, reattached: true };
+}
+
+/**
+ * Switch the model of a live session. `/model` sent as a message arrives as
+ * plain text, so this uses the control request the Claude apps send. It starts
+ * no turn. Success is reported only on the worker's own confirmation.
+ */
+export async function setModel(
+  deps: ToolDeps,
+  args: { session_id: string; model: string },
+  timing: { pollMs?: number; timeoutMs?: number } = {},
+): Promise<{ session_id: string; model: string }> {
+  const session = await deps.api.getSession(args.session_id);
+  if (session.status === "archived") throw new Error(`Session ${args.session_id} is archived.`);
+  if (detached(session)) {
+    throw new Error(
+      `Session ${args.session_id} has no worker right now, so nothing would apply the change. ` +
+      "Reattach it first.",
+    );
+  }
+
+  const requestId = `set-model-${randomUUID()}`;
+  await deps.api.postControlRequest(args.session_id, requestId, {
+    subtype: "set_model", model: args.model,
+  });
+
+  const timeoutMs = timing.timeoutMs ?? 20_000;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(timing.pollMs ?? 1000);
+    const { events } = await deps.api.listEvents(args.session_id, { limit: TURN_SCAN_LIMIT });
+    for (const event of events) {
+      if (event.event_type !== "control_response") continue;
+      const response = event.payload?.response as {
+        request_id?: string; subtype?: string; error?: string; response?: { model?: string };
+      } | undefined;
+      if (response?.request_id !== requestId) continue;
+      if (response.subtype !== "success") {
+        throw new Error(`Session ${args.session_id} refused the model: ${response.error ?? "no reason given"}`);
+      }
+      return { session_id: args.session_id, model: response.response?.model ?? args.model };
+    }
+  }
+  throw new Error(
+    `Session ${args.session_id} did not confirm the model within ${timeoutMs / 1000}s. ` +
+    "The change may still apply; check the session before repeating.",
+  );
 }
 
 /**

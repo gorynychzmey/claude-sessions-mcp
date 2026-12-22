@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { TokenReader } from "./credentials.js";
 import { parseSse } from "./stream.js";
 
@@ -143,6 +144,27 @@ export class SessionsApi {
         events: [{
           event_type: "user_message",
           payload: { type: "user", message: { role: "user", content: text } },
+        }],
+      }),
+    });
+  }
+
+  /**
+   * A control request, the channel the Claude apps use for settings of a live
+   * session. The worker answers with a `control_response` event that carries
+   * the same request id; the POST itself only says the event was stored.
+   */
+  async postControlRequest(
+    sessionId: string,
+    requestId: string,
+    request: { subtype: string } & Record<string, unknown>,
+  ): Promise<void> {
+    await this.request(`/${sessionId}/events`, {
+      method: "POST",
+      body: JSON.stringify({
+        events: [{
+          event_type: "control_request",
+          payload: { type: "control_request", request_id: requestId, uuid: randomUUID(), request },
         }],
       }),
     });
