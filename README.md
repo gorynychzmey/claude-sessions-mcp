@@ -55,7 +55,7 @@ claude mcp add --transport http --scope user sessions http://127.0.0.1:8765/mcp
 | --- | --- | --- |
 | `HOST` | `127.0.0.1` | Interface to bind. Only `127.0.0.1`, `localhost` and `::1` are accepted — the server spawns agents, so it refuses to start on any other address. Requests carrying a foreign `Host` header are rejected as well. |
 | `PORT` | `8765` | Port the server listens on (loopback only). |
-| `CLAUDE_SESSIONS_MCP_MAX_SPAWNED` | `3` | Ceiling on sessions this server may have spawned and left active per bridge. |
+| `CLAUDE_SESSIONS_MCP_MAX_SPAWNED` | `6` | Ceiling on sessions this server may have spawned and left active per bridge. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Where Claude Code keeps its config, including bridge pointer files. |
 | `CLAUDE_CREDENTIALS_PATH` | `<CLAUDE_CONFIG_DIR>/.credentials.json` | Path to the claude.ai OAuth credentials file. |
 
@@ -143,6 +143,14 @@ real one, as a guard against a precheck that wrongly reports no work.
   "precheck_max_skip_h": 24
 }
 ```
+
+### Dispatchers
+
+`claude-sessions dispatch <instance> <title>` starts a session tagged
+`role:dispatcher` with the prompt from stdin, prints its id and returns at once.
+The Primes hook gives such a session no name until it takes the task. Used by
+the `primes-desk` service (repo `primes-mcp`). The `spawn_session` tool does not
+take tags, so a session cannot give another one a role.
 
 ### Safety rails
 

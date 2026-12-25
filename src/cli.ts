@@ -9,7 +9,7 @@ import { SessionsApi } from "./api.js";
 import { createTokenReader } from "./credentials.js";
 import { defaultDiscoveryDeps } from "./discovery.js";
 import { fileRegistry } from "./registry.js";
-import { parseTarget, runTask as runTaskImpl, type GateState, type RunReport } from "./run.js";
+import { parseTarget, runTask as runTaskImpl, startDispatcher, type GateState, type RunReport } from "./run.js";
 import { reattachSessions } from "./tools.js";
 import { loadConfig } from "./server.js";
 
@@ -17,11 +17,13 @@ export interface CliDeps {
   api: Pick<SessionsApi, "getSession" | "archiveSession">;
   runTask(instance: string, task: string): Promise<RunReport>;
   reattach(instance: string): Promise<unknown>;
+  dispatch(instance: string, title: string, prompt: string): Promise<unknown>;
+  readStdin(): Promise<string>;
   write(s: string): void;
   warn(s: string): void;
 }
 
-const USAGE = "usage: claude-sessions run <instance--task> | show <session-id> | archive <session-id> | reattach <instance>";
+const USAGE = "usage: claude-sessions run <instance--task> | show <session-id> | archive <session-id> | reattach <instance> | dispatch <instance> <title> (prompt on stdin)";
 
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const [command, ...rest] = argv;
@@ -49,6 +51,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       case "reattach": {
         if (!rest[0]) throw new Error(USAGE);
         deps.write(`${JSON.stringify(await deps.reattach(rest[0]))}\n`);
+        return 0;
+      }
+      case "dispatch": {
+        if (!rest[0] || !rest[1]) throw new Error(USAGE);
+        deps.write(`${JSON.stringify(await deps.dispatch(rest[0], rest[1], await deps.readStdin()))}\n`);
         return 0;
       }
       case "archive": {
@@ -94,6 +101,13 @@ function productionDeps(): CliDeps {
     api,
     runTask: (instance, task) => runTaskImpl(toolDeps, instance, task),
     reattach: (instance) => reattachWhenUp(toolDeps, instance),
+    dispatch: (instance, title, prompt) => startDispatcher(toolDeps, instance, title, prompt),
+    readStdin: async () => {
+      let text = "";
+      process.stdin.setEncoding("utf8");
+      for await (const chunk of process.stdin) text += chunk;
+      return text;
+    },
     write: (s) => process.stdout.write(s),
     warn: (s) => process.stderr.write(s),
   };

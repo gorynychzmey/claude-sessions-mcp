@@ -4,6 +4,8 @@ import { archiveSession, requireInstance, spawnSession, waitForIdle, type ToolDe
 
 /** Marks a session as a Vector Prime task run; the Primes hook keys on it. */
 export const VECTOR_TAG = "role:vector-prime";
+/** A session that decides who takes a request; the Primes hook gives it no name. */
+export const DISPATCHER_TAG = "role:dispatcher";
 export const DEFAULT_TIMEOUT_MIN = 60;
 /** A precheck is a cheap shell probe; anything slower is treated as failed. */
 export const PRECHECK_TIMEOUT_MS = 60_000;
@@ -90,6 +92,20 @@ async function precheckGate(deps: RunDeps, cwd: string, key: string, spec: TaskS
   if (work === "") return { skip: true, detail: "precheck: no work" };
   if (last?.fingerprint === fingerprint) return { skip: true, detail: "precheck: no new work since the last run" };
   return { skip: false, fingerprint };
+}
+
+/**
+ * Start a dispatcher and return at once: it may keep the task and stay alive.
+ * The tag is fixed here and not offered by the spawn_session tool, so that no
+ * session can give another one a role.
+ */
+export async function startDispatcher(
+  deps: ToolDeps, instance: string, title: string, prompt: string,
+): Promise<{ session_id: string; instance: string; title: string }> {
+  if (!prompt.trim()) throw new Error("dispatch needs a prompt on stdin");
+  return spawnSession(deps, {
+    instance, title, prompt, caller: "dispatch", permission_mode: "auto", tags: [DISPATCHER_TAG],
+  });
 }
 
 export async function runTask(deps: RunDeps, instance: string, task: string): Promise<RunReport> {

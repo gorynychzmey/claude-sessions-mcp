@@ -46,6 +46,16 @@ describe("claude-sessions CLI", () => {
     expect(o2.err.join("")).toContain("No running bridge");
   });
 
+  it("dispatch passes the prompt from stdin and prints the session", async () => {
+    const o = io();
+    const dispatch = vi.fn(async () => ({ session_id: "cse_1", instance: "infra", title: "t" }));
+    const readStdin = vi.fn(async () => "do it");
+    expect(await main(["dispatch", "infra", "t"], { dispatch, readStdin, ...o } as never)).toBe(0);
+    expect(dispatch).toHaveBeenCalledWith("infra", "t", "do it");
+    expect(JSON.parse(o.out.join("")).session_id).toBe("cse_1");
+    expect(await main(["dispatch", "infra"], { dispatch, readStdin, ...io() } as never)).toBe(1);
+  });
+
   it("rejects an unknown command", async () => {
     const o = io();
     expect(await main(["frobnicate"], { ...o } as never)).toBe(2);
