@@ -58,6 +58,7 @@ try {
 console.log(`release: ${current} -> ${bump}`);
 run("npm", ["run", "build"]);
 run("npx", ["vitest", "run"]);
+run("npm", ["run", "test:bridge"]);
 
 // npm version writes package.json and the lock file, commits both, and tags
 // the commit vX.Y.Z (its default tag-version-prefix).

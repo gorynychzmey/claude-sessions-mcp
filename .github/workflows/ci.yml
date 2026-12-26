@@ -21,3 +21,7 @@ jobs:
       - run: npm run build
 
       - run: npm test
+
+      # bash -n on every bridge script, then the shell tests (no systemd, no
+      # claude: they run against fakes in a temporary home).
+      - run: npm run test:bridge

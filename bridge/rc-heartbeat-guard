@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+#
+# Restart guard for claude-rc@<instance>.service.
+#
+# WHY: measured 2026-09-18, a NIC link flap (five "Link is Down" in under two
+# minutes) wedged all six Remote Control servers of a machine at once. Each one
+# printed "[05:20:3x] Reconnected after Ns" and then went silent forever, while
+# the cloud side kept reporting connectionStatus=disconnected. The process
+# stayed alive and its event loop kept running -- one of them logged a failed
+# child session seven hours later -- so Restart= could not see it: nothing ever
+# exits.
+#
+# HOW: a healthy server repaints its banner once a second (25186-25193 journal
+# lines per full hour, measured over 11 hours of healthy operation). That makes
+# silence a hard, measurable failure signal. This script sits on the server's
+# stdout, passes its lines on to the journal, and kills the server when the
+# stream goes quiet for too long. The unit's Restart= then brings it back.
+#
+# Why silence and not "no connection": while the network is genuinely down the
+# server is NOT silent -- it prints a "Reconnecting ... retrying in Ns" line
+# every second. So an ordinary outage does not trip this guard; only the wedged
+# state does, where the server believes it is connected and says nothing.
+#
+# The threshold carries ~300x headroom over the observed 1s heartbeat. It is
+# deliberately blunt: a restart kills every session this server holds
+# (KillMode=control-group, see the unit), so it must never fire on a server
+# that is merely busy.
+#
+# IDLE IS NOT A WEDGE (measured 2026-09-28..30): the server
+# repaints only while a session is attached. With "Capacity: 0/N" it goes
+# quiet and is perfectly healthy -- a client attached instantly after 3.5
+# silent minutes. Treating that as a wedge killed one idle bridge 43 times in a
+# row on 2026-09-28. So silence counts only while the last banner showed at
+# least one session. An idle server that did wedge costs nothing but new
+# attaches, and a scheduled task that cannot spawn fails loudly on its own.
+#
+# JOURNAL: the once-a-second repaint was 99.8% of the user
+# journal and pushed everything else out of journald's 4G within days. Each
+# repaint starts with ESC[nA ESC[J; a line reaches the journal only if its
+# text (escapes stripped) was not in the previous repaint. Once an hour the
+# whole banner is let through, so the journal always shows the current state.
+#
+# OUTAGE (2026-10-31): a real outage is not silent, but it is
+# not endless either. After 12 minutes unreachable the client prints "Server
+# unreachable for 12 minutes, giving up.", shuts its sessions down and exits 0
+# -- and that clean exit drops its environment: the next start registers a new
+# env id and reattaches nothing. Five bridges went that way at once and, exit 0
+# being a success, stayed down for five hours. A SIGTERM, by contrast, keeps the
+# environment (like any `systemctl restart`). So the guard stops the server
+# itself once the outage reaches RC_OUTAGE_LIMIT, well before the client's own
+# 12 minutes; the restarted server gets a fresh 12 minutes of retrying.
+#
+# The outage start is read off the "disconnected 9m 17s" counter, and the guard
+# wakes itself up at the deadline: during an outage the server prints only once
+# per retry attempt, and with backoff the gaps grow to minutes -- on 2026-10-31
+# the last line before giving up said 9m 17s, so waiting for a line showing
+# >=10 min would have waited forever.
+
+set -uo pipefail
+
+readonly INSTANCE=${1:-unknown}
+readonly SILENCE_LIMIT=${RC_SILENCE_LIMIT:-300}
+readonly KEYFRAME_EVERY=${RC_KEYFRAME_EVERY:-3600}
+readonly OUTAGE_LIMIT=${RC_OUTAGE_LIMIT:-600}
+
+log() { printf 'rc-heartbeat-guard[%s]: %s\n' "$INSTANCE" "$*"; }
+
+# Kill the SERVER only, never the process group.
+#
+# Measured 2026-09-20: group-killing works, but it takes the unit's main process
+# (the bash running the pipeline) down by SIGTERM, and systemd counts SIGTERM,
+# SIGINT, SIGHUP and SIGPIPE as CLEAN terminations. Restart=on-failure therefore
+# did nothing and the unit sat there dead -- a worse outcome than the wedge it
+# was meant to cure. Signalling just the server and then failing ourselves gives
+# the pipeline (with pipefail) a non-zero exit code, which systemd does treat as
+# a failure.
+readonly EXIT_WEDGED=75
+
+readonly REPAINT=$'\e\[[0-9]+A\e\[J'
+readonly ESCAPES=$'(\e\[[0-9;?]*[A-Za-z]|\e\][^\a]*\a)'
+
+# Text of a banner line without cursor moves, colours and OSC 8 hyperlinks,
+# left in $PLAIN (no command substitution: that would fork per banner line).
+plain() {
+    PLAIN=$1
+    while [[ $PLAIN =~ $ESCAPES ]]; do PLAIN=${PLAIN/"${BASH_REMATCH[0]}"/}; done
+}
+
+declare -A shown=() painting=()
+sessions=unknown          # attached sessions per the last banner
+outage_since=             # $SECONDS when the current outage began, if any
+next_keyframe=$(( SECONDS + KEYFRAME_EVERY ))
+
+pass() {  # print a server line unless the previous repaint already had it
+    local text
+    if [[ $1 =~ $REPAINT ]]; then
+        shown=(); for text in "${!painting[@]}"; do shown[$text]=1; done
+        painting=()
+        if (( SECONDS >= next_keyframe )); then
+            shown=(); next_keyframe=$(( SECONDS + KEYFRAME_EVERY ))
+        fi
+    fi
+    plain "$1"; text=$PLAIN
+    # Blank (or escape-only) lines carry nothing to compare, and "" is not a
+    # valid associative-array key -- pass them straight through.
+    [[ -z $text ]] && { printf '%s\n' "$1"; return; }
+    [[ $text =~ Capacity:\ ([0-9]+)/ ]] && sessions=${BASH_REMATCH[1]}
+    track_outage "$text"
+    painting[$text]=1
+    [[ -n ${shown[$text]+x} ]] || printf '%s\n' "$1"
+}
+
+# "Reconnecting ... disconnected 1h 2m 3s" opens (or dates back) an outage;
+# "Reconnected after Ns" or a "Connected" status line closes it.
+track_outage() {
+    local t=$1 secs=0
+    if [[ $t =~ Reconnecting.*disconnected\ (([0-9]+)h\ ?)?(([0-9]+)m\ ?)?(([0-9]+)s)? ]]; then
+        secs=$(( ${BASH_REMATCH[2]:-0} * 3600 + ${BASH_REMATCH[4]:-0} * 60 + ${BASH_REMATCH[6]:-0} ))
+        (( secs = SECONDS - secs ))
+        [[ -z $outage_since ]] || (( secs < outage_since )) && outage_since=$secs
+    elif [[ $t =~ Reconnected\ after|\ Connected\ · ]]; then
+        outage_since=
+    fi
+}
+
+terminate_server() {  # $1 = reason, $2 = what is killed; never returns
+    # The server is our sibling: both are children of the bash that systemd
+    # started as MainPID.
+    server=$(pgrep -P "$PPID" -x claude | head -1)
+    if [[ -z $server ]]; then
+        log "$1 and no server child of $PPID found; failing"
+        exit "$EXIT_WEDGED"
+    fi
+    log "$1, terminating ${2:-server} $server"
+    kill -TERM "$server" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$server" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$server" 2>/dev/null; then
+        log "server $server ignored SIGTERM, sending SIGKILL"
+        kill -KILL "$server" 2>/dev/null
+    fi
+    exit "$EXIT_WEDGED"
+}
+
+outage_check() {
+    [[ -n $outage_since ]] && (( SECONDS - outage_since >= OUTAGE_LIMIT )) &&
+        terminate_server "unreachable for $(( SECONDS - outage_since ))s (outage limit ${OUTAGE_LIMIT}s)"
+}
+
+while true; do
+    # Wake up at the outage deadline even if no line arrives by then.
+    wait_for=$SILENCE_LIMIT
+    if [[ -n $outage_since ]]; then
+        left=$(( outage_since + OUTAGE_LIMIT - SECONDS ))
+        (( left < 1 )) && left=1
+        (( left < wait_for )) && wait_for=$left
+    fi
+    # -r: no backslash mangling, the banner is full of ANSI escapes.
+    IFS= read -r -t "$wait_for" line
+    rc=$?
+
+    if (( rc == 0 )); then
+        pass "$line"
+        outage_check
+        continue
+    fi
+
+    # >128 is the timeout. Bash leaves whatever arrived before the deadline in
+    # $line, so a non-empty value means bytes were still flowing (a partial
+    # line) -- that is activity, not a wedge.
+    if (( rc > 128 )); then
+        if [[ -n $line ]]; then
+            printf '%s' "$line"
+            continue
+        fi
+        outage_check
+        # A short wait was only for the outage deadline; not silence yet.
+        (( wait_for < SILENCE_LIMIT )) && continue
+        # Quiet with no session attached is the normal idle state, not a wedge.
+        [[ $sessions == 0 ]] && continue
+        terminate_server "no output for ${SILENCE_LIMIT}s" "wedged server"
+    fi
+
+    # Anything else is EOF: the server exited on its own. Pass its status up
+    # through pipefail by exiting cleanly here.
+    [[ -n $line ]] && printf '%s\n' "$line"
+    exit 0
+done
