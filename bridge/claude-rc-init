@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# claude-rc-init — set up a Remote Control server instance for a project.
+#
+# Usage: claude-rc-init [<project-dir>] [options]
+#          <project-dir>        defaults to the current directory
+#          --name <instance>    systemd instance name (default: dir name, _ -> -)
+#          --spawn same-dir|worktree   (default: same-dir)
+#          --capacity <N>       max concurrent sessions (default: 8)
+#          --trust              mark the directory as trusted for Claude Code, in
+#                               place of its trust dialog. Read the directory's
+#                               .claude/ first: its hooks and MCP servers will run
+#          --no-start           write the env file and enable, but do not start
+#          --force              overwrite an existing rc-<name>.env
+#
+# Writes rc-<name>.env into the directory the installed unit reads
+# (~/.config/claude-rc unless install.sh was given another one), then enables and
+# starts claude-rc@<name>.service. A directory Claude Code does not trust yet is
+# refused without --trust; with it, RC_TRUST_WORKDIR=1 goes into the env file and
+# the unit's ExecStartPre grants the trust.
+#
+# The instance name defaults to the directory name with underscores turned into
+# dashes (my_app -> my-app). Override it with --name.
+
+set -euo pipefail
+
+UNIT="claude-rc"
+UNIT_FILE="$HOME/.config/systemd/user/$UNIT@.service"
+
+die() { echo "claude-rc-init: $*" >&2; exit 1; }
+usage() { sed -n '/^# Usage:/,/^#$/p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+
+# The directory of the env files is written in one place, the installed unit.
+# There it is in systemd's notation; %h and %% are the two specifiers install.sh
+# writes, and anything else is not guessed at.
+env_dir_from_unit() {
+    local dir="" rest
+    [[ -f "$UNIT_FILE" ]] || die "$UNIT_FILE is not installed; run bridge/install.sh from the claude-sessions-mcp repository first"
+    if [[ "$(grep -c '^EnvironmentFile=' "$UNIT_FILE")" == 1 ]]; then
+        dir="$(sed -n 's|^EnvironmentFile=-\{0,1\}\(.*\)/rc-%i\.env[[:space:]]*$|\1|p' "$UNIT_FILE")"
+    fi
+    rest="${dir//%%/}"
+    [[ -n "$dir" && "${rest#%h}" != *%* ]] \
+        || die "cannot tell from EnvironmentFile= in $UNIT_FILE where the env files live; run bridge/install.sh --env-dir DIR"
+    [[ "$dir" == %h* ]] && dir="$HOME${dir#%h}"
+    printf '%s' "${dir//%%/%}"
+}
+
+show_journal() {
+    echo "--- last journal lines ---" >&2
+    journalctl --user -u "$UNIT@$name.service" -n 12 --no-pager >&2 || true
+}
+
+dir="" name="" spawn="same-dir" capacity="8" start=1 force=0 trust=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage 0 ;;
+        --name)     [[ $# -ge 2 ]] || die "--name needs a value";     name="$2"; shift 2 ;;
+        --spawn)    [[ $# -ge 2 ]] || die "--spawn needs a value";    spawn="$2"; shift 2 ;;
+        --capacity) [[ $# -ge 2 ]] || die "--capacity needs a value"; capacity="$2"; shift 2 ;;
+        --no-start) start=0; shift ;;
+        --force)    force=1; shift ;;
+        --trust)    trust=1; shift ;;
+        -*) die "unknown option: $1 (see --help)" ;;
+        *)  [[ -n "$dir" ]] && die "more than one directory given: $dir and $1"
+            dir="$1"; shift ;;
+    esac
+done
+
+ENV_DIR="$(env_dir_from_unit)"
+
+dir="${dir:-$PWD}"
+[[ -d "$dir" ]] || die "no such directory: $dir"
+dir="$(cd "$dir" && pwd -P)" || die "cannot enter directory: $dir"
+
+# Underscores are legal in a systemd instance name; dashes are the convention
+# here, so that one project is not served under two spellings.
+[[ -n "$name" ]] || name="$(basename "$dir" | tr '_' '-')"
+[[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || die "bad instance name '$name' — use letters, digits, dot, dash, underscore"
+
+case "$spawn" in
+    same-dir) ;;
+    worktree)
+        # The server falls back to same-dir outside a git repo, with a warning
+        # that only reaches the journal. Fail loudly here instead.
+        git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 \
+            || die "--spawn worktree needs a git repository, and $dir is not one" ;;
+    *) die "--spawn must be same-dir or worktree (got: $spawn)" ;;
+esac
+
+[[ "$capacity" =~ ^[1-9][0-9]*$ ]] || die "--capacity must be a positive integer (got: $capacity)"
+
+env_file="$ENV_DIR/rc-$name.env"
+if [[ -e "$env_file" && $force -eq 0 ]]; then
+    existing="$(sed -n 's/^WORKDIR=//p' "$env_file" | head -1)"
+    [[ "$existing" == "$dir" ]] \
+        && die "$env_file already exists for this directory — nothing to do (use --force to rewrite)"
+    die "$env_file already exists and points at $existing (use --force to overwrite, or --name for a different instance)"
+fi
+
+# A second server in the same directory makes both archive each other's
+# sessions, so refuse to create one.
+for f in "$ENV_DIR"/rc-*.env; do
+    [[ -e "$f" ]] || continue
+    [[ "$f" == "$env_file" ]] && continue
+    [[ "$(sed -n 's/^WORKDIR=//p' "$f" | head -1)" == "$dir" ]] \
+        && die "$(basename "$f" .env | sed 's/^rc-//') already serves $dir — two servers in one directory archive each other's sessions"
+done
+
+# Asked here as well as at the start: otherwise the instance would be enabled
+# and left failing over and over. claude-trust itself says what to do.
+(( trust )) || RC_TRUST_WORKDIR=0 "$HOME/.local/bin/claude-trust" --ensure "$dir" \
+    || die "nothing was written; run this again once the directory is trusted, or with --trust"
+
+mkdir -p "$ENV_DIR"
+cat > "$env_file" <<EOF
+# Remote Control server for the $name project.
+# Generated by claude-rc-init on $(date -Is).
+# Read by claude-rc@$name.service. The settings are described in the README of
+# claude-sessions-mcp. The environment id, for claude.ai/code?environment=...:
+#   journalctl --user -u claude-rc@$name | grep -o 'environment=env_[A-Za-z0-9]*'
+
+WORKDIR=$dir
+RC_SPAWN=$spawn
+RC_CAPACITY=$capacity
+EOF
+if (( trust )); then
+    cat >> "$env_file" <<EOF
+# Consent to mark WORKDIR as trusted: whatever its .claude/ holds (settings,
+# hooks, MCP servers, skills) is loaded and run without the trust dialog.
+RC_TRUST_WORKDIR=1
+EOF
+fi
+echo "wrote $env_file"
+
+systemctl --user daemon-reload
+
+if [[ $start -eq 1 ]]; then
+    systemctl --user enable --now "$UNIT@$name.service" || { show_journal; exit 1; }
+    # The bridge needs a moment to register the environment before its id shows
+    # up in the journal.
+    sleep 22
+    state="$(systemctl --user is-active "$UNIT@$name.service" || true)"
+    echo "$UNIT@$name: $state"
+    if [[ "$state" != "active" ]]; then
+        show_journal
+        exit 1
+    fi
+    env_id="$(journalctl --user -u "$UNIT@$name.service" --since '-2min' --no-pager 2>/dev/null \
+              | grep -oE 'env_[A-Za-z0-9]+' | tail -1 || true)"
+    [[ -n "$env_id" ]] \
+        && echo "https://claude.ai/code?environment=$env_id" \
+        || echo "(environment id not in the journal yet — re-run the journalctl line from the env file)"
+else
+    systemctl --user enable "$UNIT@$name.service"
+    echo "enabled but not started; run: systemctl --user start $UNIT@$name"
+fi

@@ -1,0 +1,125 @@
+[Unit]
+Description=Claude Code Remote Control server — %i
+Documentation=https://code.claude.com/docs/en/remote-control
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# `claude remote-control` stays in the foreground serving sessions until killed.
+Type=simple
+
+# Defaults, all placed BEFORE EnvironmentFile so a per-instance rc-<name>.env
+# can override them: with systemd the later assignment wins. Until 2026-10-15
+# RC_SPAWN/RC_CAPACITY sat after it, so every env file's RC_CAPACITY was
+# silently ignored and all bridges ran at 8.
+#
+# Silence threshold for the heartbeat guard below, in seconds.
+Environment=RC_SILENCE_LIMIT=300
+# Outage length after which the guard restarts the server itself, in seconds.
+# Must stay below the client's own 12 minutes, after which it exits 0 and drops
+# the environment.
+Environment=RC_OUTAGE_LIMIT=600
+# `same-dir` matches the CLI default and is the safe choice: `worktree` silently
+# falls back to it outside a git repo.
+Environment=RC_SPAWN=same-dir
+# Concurrent sessions, interactive and scheduled task runs alike. A full bridge
+# refuses new runs ("at capacity" in their output), so watch the fill level.
+Environment=RC_CAPACITY=8
+# Consent to mark WORKDIR as a trusted workspace; see ExecStartPre below. Set
+# here so that only the env file can give it, not a stray variable in the user
+# manager's environment.
+Environment=RC_TRUST_WORKDIR=0
+
+# Per-instance config: WORKDIR is required; the settings above are optional.
+# bridge/install.sh --env-dir writes another directory here, and claude-rc-init
+# reads it from here, so this line is the only place that names it.
+EnvironmentFile=%h/.config/claude-rc/rc-%i.env
+
+# The server serves the directory it runs in — there is no flag to point it
+# elsewhere — so the instance's WORKDIR has to become the process's cwd. systemd
+# does not expand env vars in WorkingDirectory=, hence the `cd` in ExecStart.
+
+# No --continue: it restores only ONE session and then exits when that session
+# ends, dropping the server out of spawn mode. A plain start in the same
+# directory brings back EVERY session this server was serving (lazily — a
+# session reappears when a client opens it), and reuses the recorded
+# environment id so the claude.ai/code?environment=... link stays valid.
+#
+# --create-session-in-dir is left at its default (on) ON PURPOSE: only a start
+# that pre-creates an anchor session writes bridge-pointer.json, and that file is
+# what keeps the environment across restarts (anthropics/claude-code#96346).
+# The anchor itself is not needed afterwards, so rc-anchor-archive archives it
+# as soon as the pointer names it. Verified 2026-09-23 on 2.1.280.
+# `claude remote-control` refuses to start in a directory that has not been
+# trusted, and under systemd that surfaces only as a restart loop in the
+# journal ("Workspace not trusted"). So the start is stopped here instead, with a
+# message that says what to do. Restart=always is expected to retry a failed
+# ExecStartPre too, every RestartSec, so the bridge comes up by itself once the
+# directory is trusted; `systemctl --user stop` ends the retries.
+#
+# With RC_TRUST_WORKDIR=1 in the env file this grants the trust, which removes
+# the interactive trust dialog for whatever WORKDIR names. Trust means Claude
+# loads and acts on that directory's .claude/ — settings, hooks, MCP servers,
+# skills. Do not give that consent for a repository whose .claude/ you have not
+# read.
+ExecStartPre=/bin/sh -c 'exec "$HOME/.local/bin/claude-trust" --ensure "$WORKDIR"'
+# Leading '-' on both: archiving is housekeeping and must never fail the
+# bridge. If `save` itself can't run or write its state file, `archive` sees
+# no state and skips — it never mistakes that for "nothing to compare against".
+ExecStartPre=-%h/.local/bin/rc-anchor-archive save
+ExecStartPost=-%h/.local/bin/rc-anchor-archive archive
+# Hand the new bridge back the sessions the old one held. A
+# stopped bridge keeps its sessions' work leases, and on start it re-queues
+# only the anchor its pointer names: every other session had no worker for ~6
+# minutes and then until a client re-opened it -- the "Remote Control
+# disconnected" seen after restarting a bridge on 2026-09-30. Runs after
+# `archive`, which has already waited for the bridge to register. Leading '-':
+# housekeeping, never fails the bridge. Worst case archive (~30 s) plus
+# reattach's own wait (60 s) exceeds the 90 s default start timeout, hence 150.
+ExecStartPost=-%h/.local/bin/claude-sessions reattach %i
+TimeoutStartSec=150
+
+# The server's stdout runs through rc-heartbeat-guard, which restarts the unit
+# when the stream goes quiet. Measured 2026-09-18: a NIC link flap left all six
+# servers of a machine alive but wedged — each printed "Reconnected after Ns" and then never
+# spoke again, while the cloud side reported disconnected. Nothing exits in that
+# state, so Restart= alone cannot see it. A healthy server repaints
+# its banner once a second, so silence is a reliable signal; during a REAL
+# outage it is not silent (it prints a "Reconnecting" line every second), which
+# is what keeps the guard from firing on an ordinary network drop.
+#
+# Consequences of the pipeline, both deliberate:
+#   - MainPID is now this bash, not claude. Anything that inspects
+#     /proc/<MainPID>/exe (e.g. a version-drift check) must descend to the child.
+#   - `exec` is gone because a pipeline cannot be exec'd; `set -o pipefail` keeps
+#     a failing server visible to systemd instead of being masked by the guard's
+#     exit status.
+ExecStart=/bin/bash -c 'set -o pipefail; cd "$WORKDIR" || exit 1; "$HOME/.local/bin/claude" remote-control \
+    --name "%i" \
+    --spawn "$RC_SPAWN" \
+    --capacity "$RC_CAPACITY" 2>&1 | "$HOME/.local/bin/rc-heartbeat-guard" "%i"'
+
+# stdin must not be a TTY here; the server also renders a banner and reads keys
+# (space for QR, w to toggle spawn mode) when one is present. It runs fine
+# without: verified with setsid + </dev/null.
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+# KillMode is deliberately LEFT AT THE DEFAULT (control-group). Measured
+# 2026-09-17: on SIGTERM the server takes its session workers down with it in
+# under a second, but on SIGKILL the workers SURVIVE and reparent to the
+# subreaper. KillMode=process would therefore leak an orphaned worker per
+# session on every hard stop. The control-group default reaps them.
+TimeoutStopSec=120
+
+# always, not on-failure: after 12 minutes unreachable the
+# server gives up and exits 0, and on 2026-10-31 five bridges sat dead for five
+# hours because a clean exit is not a failure. The guard now stops the server
+# before that (RC_OUTAGE_LIMIT), so this is the backstop for any other clean
+# exit. `systemctl stop` still stops for good: Restart= never applies to it.
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

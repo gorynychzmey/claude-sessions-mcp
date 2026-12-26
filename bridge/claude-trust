@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# claude-trust — mark directories as trusted workspaces for Claude Code.
+#
+# Usage: claude-trust <dir> [<dir>...]
+#        claude-trust --list
+#        claude-trust --check <dir>
+#        claude-trust --ensure <dir>   what the bridge unit runs before a start:
+#                      succeeds when the directory is trusted, and grants trust
+#                      only with RC_TRUST_WORKDIR=1 in the environment
+#
+# Equivalent to running `claude` in the directory once and accepting the trust
+# dialog. Claude Code itself names this as the alternative; its own error says:
+#
+#   "Run Claude Code interactively here once and accept the trust dialog, or set
+#    projects[<path>].hasTrustDialogAccepted: true in ~/.claude.json."
+#
+# Needed because `claude remote-control` refuses to start in an untrusted
+# directory, which under systemd shows up only as a restart loop in the journal.
+#
+# WHAT TRUST MEANS: a trusted directory is one where Claude Code will load and
+# act on project-scoped configuration — .claude/settings.json, hooks, MCP
+# servers, skills, agent definitions. Trusting a directory you have not read is
+# how a cloned repository gets to run its own hooks on your machine. Pass paths
+# explicitly, one at a time, and look at what is in .claude/ first.
+#
+# Trust is INHERITED UPWARD: Claude walks from the directory towards the
+# filesystem root and stops at the first trusted ancestor. So trusting a parent
+# directory trusts everything beneath it — which is why this script takes
+# explicit paths and never walks a tree granting them.
+#
+# It does NOT follow git worktrees. A worktree kept outside the main checkout
+# (~/src/app.worktrees/x for ~/src/app) shares no trusted ancestor with it
+# and has to be trusted on its own. Check with --check before assuming.
+
+set -euo pipefail
+
+CONFIG="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+
+die() { echo "claude-trust: $*" >&2; exit 1; }
+
+[[ -f "$CONFIG" ]] || die "config not found: $CONFIG"
+command -v python3 >/dev/null || die "python3 is required"
+
+usage() {
+    sed -n '/^# Usage:/,/^#$/p' "$0" | sed 's/^# \?//'
+    exit "${1:-0}"
+}
+
+# Absolute path of a directory. An empty argument is refused by name: `cd ""`
+# stays where it is in some bash versions, and under systemd that is the home
+# directory, so an unset WORKDIR would have trusted everything beneath it.
+resolve() {
+    [[ -n "$1" ]] || die "empty directory name (is WORKDIR set?)"
+    (cd -- "$1" 2>/dev/null && pwd -P) || die "no such directory: $1"
+}
+
+check() {  # $1 = resolved directory
+    python3 - "$CONFIG" "$1" <<'PY'
+import json, sys, os
+cfg, d = json.load(open(sys.argv[1])), sys.argv[2]
+projects = cfg.get("projects") or {}
+# Mirror Claude's upward walk: a trusted ancestor trusts the descendant.
+cur = d
+while True:
+    if (projects.get(cur) or {}).get("hasTrustDialogAccepted"):
+        print(f"trusted: {d}" + ("" if cur == d else f" (via ancestor {cur})"))
+        sys.exit(0)
+    parent = os.path.dirname(cur)
+    if parent == cur:
+        break
+    cur = parent
+print(f"NOT trusted: {d}")
+sys.exit(1)
+PY
+}
+
+[[ $# -eq 0 ]] && usage 1
+
+case "$1" in
+    -h|--help) usage 0 ;;
+    --list)
+        python3 - "$CONFIG" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+trusted = sorted(p for p, v in (cfg.get("projects") or {}).items()
+                 if (v or {}).get("hasTrustDialogAccepted"))
+print("\n".join(trusted) if trusted else "(none trusted)")
+PY
+        exit 0 ;;
+    --check)
+        shift
+        [[ $# -eq 1 ]] || die "--check takes exactly one directory"
+        d="$(resolve "$1")" || exit 1
+        check "$d"
+        exit $? ;;
+    --ensure)
+        shift
+        [[ $# -eq 1 ]] || die "--ensure takes exactly one directory"
+        d="$(resolve "$1")" || exit 1
+        if [[ "${RC_TRUST_WORKDIR:-}" != 1 ]]; then
+            check "$d" && exit 0
+            die "Claude Code does not trust $d, so no Remote Control server can run there. Do one of:
+  - run \`claude\` in that directory once and accept the trust dialog;
+  - read the directory's .claude/ (settings, hooks, MCP servers, skills: trust lets all of it run),
+    then set RC_TRUST_WORKDIR=1 in the instance's env file. For a new instance,
+    \`claude-rc-init --trust\` writes that line."
+        fi
+        set -- "$d" ;;  # consent given: grant below
+esac
+
+# --- grant -------------------------------------------------------------------
+# Resolve every path before touching the config, so a typo aborts the whole run
+# rather than leaving half the arguments applied.
+dirs=()
+for arg in "$@"; do
+    [[ "$arg" == -* ]] && die "unknown option: $arg (see --help)"
+    d="$(resolve "$arg")" || exit 1
+    dirs+=("$d")
+done
+
+python3 - "$CONFIG" "${dirs[@]}" <<'PY'
+import json, os, shutil, sys, tempfile
+
+config, dirs = sys.argv[1], sys.argv[2:]
+with open(config) as fh:
+    cfg = json.load(fh)
+
+# Same defaults Claude Code uses when it creates a project entry itself.
+DEFAULTS = {
+    "allowedTools": [],
+    "mcpContextUris": [],
+    "mcpServers": {},
+    "enabledMcpjsonServers": [],
+    "disabledMcpjsonServers": [],
+    "hasTrustDialogAccepted": False,
+    "hasClaudeMdExternalIncludesApproved": False,
+    "hasClaudeMdExternalIncludesWarningShown": False,
+}
+
+projects = cfg.setdefault("projects", {})
+changed = []
+for d in dirs:
+    entry = projects.get(d)
+    if entry is None:
+        entry = projects[d] = dict(DEFAULTS)
+    if entry.get("hasTrustDialogAccepted") is True:
+        print(f"already trusted: {d}")
+        continue
+    entry["hasTrustDialogAccepted"] = True
+    changed.append(d)
+
+if not changed:
+    sys.exit(0)
+
+# Atomic replace: this file holds all Claude Code state (91 KB and growing when
+# this was written),
+# so a partial write would be expensive to lose. Write a sibling temp file,
+# fsync it, copy the original's mode, then rename over it.
+d = os.path.dirname(config) or "."
+fd, tmp = tempfile.mkstemp(dir=d, prefix=".claude.json.", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w") as fh:
+        json.dump(cfg, fh, indent=2, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    shutil.copymode(config, tmp)
+    os.replace(tmp, config)
+except BaseException:
+    os.unlink(tmp)
+    raise
+
+for d in changed:
+    print(f"trusted: {d}")
+PY
