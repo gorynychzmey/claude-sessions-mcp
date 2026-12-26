@@ -199,8 +199,29 @@ The measurements behind each of these are in the comments of the files.
 
 ### Install
 
-Needs Linux with systemd, `jq`, `pgrep` and `python3`, Claude Code at
-`~/.local/bin/claude`, and this repository's CLI next to it:
+Before the first bridge:
+
+- Linux with systemd, `jq`, `pgrep` and `python3`, and Claude Code at
+  `~/.local/bin/claude`.
+- **Sign in, and run `claude remote-control` once by hand** as the user the bridges
+  will run as. It asks for confirmation the first time, and under systemd nobody
+  can answer.
+- **`node` on the `PATH` of the systemd user manager**, which is not the `PATH` of
+  your shell: a node from nvm, fnm or the like is usually missing there. The
+  bridge itself starts without it, but `claude-sessions` does not, so leftover
+  anchors stay and sessions get no worker after a restart. Look with
+  `systemctl --user show-environment | grep ^PATH=`; to add a directory:
+
+  ```bash
+  mkdir -p ~/.config/environment.d
+  echo "PATH=$(dirname "$(command -v node)"):\$PATH" > ~/.config/environment.d/50-node.conf
+  systemctl --user daemon-reload
+  ```
+
+  With a version manager that directory carries the version, so repeat this when
+  you change it. `bridge/install.sh` prints a note if node is not found.
+
+Then build this repository's CLI, link it next to Claude Code and install the unit:
 
 ```bash
 npm install && npm run build
@@ -236,6 +257,9 @@ This writes the env file, enables and starts `claude-rc@my-app`, and prints the
 link to the environment. `--help` lists the options. Run one server per
 directory: two archive each other's sessions.
 
+To write the settings of an instance anew, use `--force`. The old file is kept as
+`rc-<name>.env.bak-<time>`, and a running bridge is not restarted.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `WORKDIR` | required | The project directory, absolute. |
@@ -245,6 +269,12 @@ directory: two archive each other's sessions.
 | `RC_SILENCE_LIMIT` | `300` | Seconds of silence, with a session attached, after which the server counts as wedged. |
 | `RC_OUTAGE_LIMIT` | `600` | Seconds offline after which the server is restarted. Keep it below 720. |
 | `RC_KEYFRAME_EVERY` | `3600` | Seconds between full banners in the journal. |
+
+The two limits are whole numbers of seconds from 1 up, without a unit;
+`RC_KEYFRAME_EVERY` may also be `0`, for a full banner at every repaint. With any
+other value (`0`, `5m`, `300s`, empty) the guard uses the default and says so in
+the journal. Neither check can be switched off; to all but disable the one for
+silence, set it to `999999999`, the largest value taken.
 
 An edited env file takes effect at the next restart of the bridge.
 
@@ -281,6 +311,36 @@ session back to the new server, so that it gets a worker again.
 `systemctl --user stop` stops a bridge for good; any other exit is followed by a
 new start after 10 s.
 
+### Upgrading, or taking over an existing unit
+
+Coming from 0.5.2 or earlier, or from a `claude-rc@.service` of your own:
+
+1. **Set the task labels first, if anything depends on them.** The default tag and
+   title of `claude-sessions run` have changed. `CLAUDE_SESSIONS_TASK_TAG` and
+   `CLAUDE_SESSIONS_TASK_TITLE`, set where the CLI runs (the unit of your scheduled
+   tasks), keep the old ones. To see what they were:
+
+   ```bash
+   git show v0.5.2:src/run.ts | grep -E 'role:|title:|caller:'   # write ${task} as {task}
+   ```
+
+   These sessions are also tagged `spawned-by:scheduled-task` now. There is no
+   setting for that one, so adjust whatever filters by the old value.
+2. **Copy the precheck state**, or a task with a `precheck` may run once more than
+   needed. It moved to `claude-sessions-mcp/tasks` under `$XDG_STATE_HOME`
+   (`~/.local/state`); `git show v0.5.2:src/cli.ts | grep XDG_STATE_HOME` names the
+   old directory. The files keep their names.
+3. **Only then build.** If `~/.local/bin/claude-sessions` is a link into this
+   checkout, `npm run build` switches it at once, for the next scheduled task too.
+4. **Check trust.** This unit does not mark `WORKDIR` as trusted by itself, which
+   yours may have done. Directories trusted before stay so. For the others see
+   [Trust](#trust); `claude-trust --check <dir>` tells.
+5. **Run `bridge/install.sh`.** It reads the env directory from the installed unit
+   and keeps it, and leaves a copy of every file it did not write. If it cannot
+   tell the directory, it stops and asks for `--env-dir`.
+6. **Restart the bridges when their sessions are idle.** Until then they run the
+   old version.
+
 ### Update and uninstall
 
 To update, pull, run `npm install && npm run build` and `bridge/install.sh`
@@ -293,7 +353,8 @@ then delete `~/.config/systemd/user/claude-rc@.service`; `claude-rc-init`,
 `claude-trust`, `rc-heartbeat-guard` and `rc-anchor-archive` in `~/.local/bin`;
 `~/.local/state/claude-rc`; and the env files. Finish with
 `systemctl --user daemon-reload`. Directories stay trusted; that is recorded in
-`~/.claude.json` as `hasTrustDialogAccepted`.
+`~/.claude.json` as `hasTrustDialogAccepted`. The empty
+`~/.claude.json.claude-trust.lock` can go too.
 
 ## Releasing
 
