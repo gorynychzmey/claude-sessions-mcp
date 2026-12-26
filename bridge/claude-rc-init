@@ -10,7 +10,9 @@
 #                               place of its trust dialog. Read the directory's
 #                               .claude/ first: its hooks and MCP servers will run
 #          --no-start           write the env file and enable, but do not start
-#          --force              overwrite an existing rc-<name>.env
+#          --force              replace an existing rc-<name>.env; the old one is
+#                               kept as rc-<name>.env.bak-<time>. A running bridge
+#                               is not restarted
 #
 # Writes rc-<name>.env into the directory the installed unit reads
 # (~/.config/claude-rc unless install.sh was given another one), then enables and
@@ -22,6 +24,7 @@
 # dashes (my_app -> my-app). Override it with --name.
 
 set -euo pipefail
+unset CDPATH    # with it, cd may enter another directory, and prints where it went
 
 UNIT="claude-rc"
 UNIT_FILE="$HOME/.config/systemd/user/$UNIT@.service"
@@ -43,6 +46,17 @@ env_dir_from_unit() {
         || die "cannot tell from EnvironmentFile= in $UNIT_FILE where the env files live; run bridge/install.sh --env-dir DIR"
     [[ "$dir" == %h* ]] && dir="$HOME${dir#%h}"
     printf '%s' "${dir//%%/%}"
+}
+
+# The directory an env file names, as systemd reads it: the last assignment
+# counts, blanks around the value and quotes are dropped.
+workdir_of() {
+    local value
+    value="$(sed -n 's/^[[:space:]]*WORKDIR=[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p' "$1" | tail -n 1)"
+    case "$value" in
+        \"*\"|\'*\') value="${value:1:${#value}-2}" ;;
+    esac
+    printf '%s' "$value"
 }
 
 show_journal() {
@@ -71,7 +85,18 @@ ENV_DIR="$(env_dir_from_unit)"
 
 dir="${dir:-$PWD}"
 [[ -d "$dir" ]] || die "no such directory: $dir"
-dir="$(cd "$dir" && pwd -P)" || die "cannot enter directory: $dir"
+# Checked before the path is resolved, as $(...) drops trailing newlines, and
+# after it, for what a symlink leads to. systemd would read such a name from the
+# env file as another one, or as further settings.
+check_name() {
+    [[ "$1" != *[[:cntrl:]\\]* && "$1" != *[[:space:]] ]] \
+        || die "$(printf 'directory name %q has a control character, a backslash or a blank at the end, which the env file cannot hold' "$1")"
+}
+check_name "$dir"
+resolved="$(cd "$dir" && pwd -P)" || die "cannot enter directory: $dir"
+[[ "$resolved" -ef "$dir" ]] || die "directory name behind $dir ends in a newline, which the env file cannot hold"
+dir="$resolved"
+check_name "$dir"
 
 # Underscores are legal in a systemd instance name; dashes are the convention
 # here, so that one project is not served under two spellings.
@@ -93,8 +118,8 @@ esac
 
 env_file="$ENV_DIR/rc-$name.env"
 if [[ -e "$env_file" && $force -eq 0 ]]; then
-    existing="$(sed -n 's/^WORKDIR=//p' "$env_file" | head -1)"
-    [[ "$existing" == "$dir" ]] \
+    existing="$(workdir_of "$env_file")"
+    [[ "$existing" -ef "$dir" ]] \
         && die "$env_file already exists for this directory — nothing to do (use --force to rewrite)"
     die "$env_file already exists and points at $existing (use --force to overwrite, or --name for a different instance)"
 fi
@@ -104,17 +129,41 @@ fi
 for f in "$ENV_DIR"/rc-*.env; do
     [[ -e "$f" ]] || continue
     [[ "$f" == "$env_file" ]] && continue
-    [[ "$(sed -n 's/^WORKDIR=//p' "$f" | head -1)" == "$dir" ]] \
+    [[ "$(workdir_of "$f")" -ef "$dir" ]] \
         && die "$(basename "$f" .env | sed 's/^rc-//') already serves $dir — two servers in one directory archive each other's sessions"
 done
 
 # Asked here as well as at the start: otherwise the instance would be enabled
-# and left failing over and over. claude-trust itself says what to do.
-(( trust )) || RC_TRUST_WORKDIR=0 "$HOME/.local/bin/claude-trust" --ensure "$dir" \
-    || die "nothing was written; run this again once the directory is trusted, or with --trust"
+# and left failing over and over. claude-trust itself says what is wrong.
+trust_rc=0
+if (( trust )); then
+    # Only whether the grant can work; the unit gives it, by the env file.
+    "$HOME/.local/bin/claude-trust" --check "$dir" > /dev/null || trust_rc=$?
+    (( trust_rc == 1 )) && trust_rc=0
+else
+    RC_TRUST_WORKDIR=0 "$HOME/.local/bin/claude-trust" --ensure "$dir" || trust_rc=$?
+fi
+case $trust_rc in
+    0) ;;
+    1) die "nothing was written; run this again once the directory is trusted, or with --trust" ;;
+    *) die "could not tell whether $dir is trusted, see above; nothing was written" ;;
+esac
 
 mkdir -p "$ENV_DIR"
-cat > "$env_file" <<EOF
+env_mode=600
+if [[ -e "$env_file" ]]; then
+    env_mode="$(stat -Lc %a "$env_file")"
+    base="$env_file.bak-$(date +%Y%m%d-%H%M%S)" copy="$base" n=0
+    while [[ -e "$copy" ]]; do n=$(( n + 1 )); copy="$base-$n"; done
+    cp -pL "$env_file" "$copy"
+    echo "kept the old file: $copy"
+fi
+# Renamed into place, so that systemd never reads half a file; at the far end of
+# a symlink, so that a file kept elsewhere stays where it is.
+target="$(readlink -f "$env_file")"
+new_env="$(mktemp "$(dirname "$target")/.rc-env.XXXXXX")"
+trap 'rm -f "$new_env"' EXIT
+cat > "$new_env" <<EOF
 # Remote Control server for the $name project.
 # Generated by claude-rc-init on $(date -Is).
 # Read by claude-rc@$name.service. The settings are described in the README of
@@ -126,15 +175,27 @@ RC_SPAWN=$spawn
 RC_CAPACITY=$capacity
 EOF
 if (( trust )); then
-    cat >> "$env_file" <<EOF
+    cat >> "$new_env" <<EOF
 # Consent to mark WORKDIR as trusted: whatever its .claude/ holds (settings,
 # hooks, MCP servers, skills) is loaded and run without the trust dialog.
 RC_TRUST_WORKDIR=1
 EOF
 fi
+chmod "$env_mode" "$new_env"
+mv -fT "$new_env" "$target"
 echo "wrote $env_file"
 
 systemctl --user daemon-reload
+
+# A running server keeps the settings it was started with, and enable --now does
+# nothing to it. start-post: it runs, and ExecStartPost= is not through yet.
+case "$(systemctl --user show -p SubState --value "$UNIT@$name.service" || true)" in
+    running|start-post)
+        systemctl --user enable "$UNIT@$name.service"
+        echo "$UNIT@$name is running and goes on with its old settings. The new ones take a restart,"
+        echo "which cuts short what its sessions are doing: systemctl --user restart $UNIT@$name"
+        exit 0 ;;
+esac
 
 if [[ $start -eq 1 ]]; then
     systemctl --user enable --now "$UNIT@$name.service" || { show_journal; exit 1; }

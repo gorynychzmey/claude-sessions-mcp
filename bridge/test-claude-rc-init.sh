@@ -1,13 +1,23 @@
 #!/bin/bash
 # Run: bash bridge/test-claude-rc-init.sh
 . "$(dirname "$0")/testlib.sh"
-# systemctl as the script needs it: records the call, reports the unit active.
-printf '#!/bin/bash\necho "systemctl $*" >> "%s/calls"\n[[ " $* " == *" is-active "* ]] && echo active\nexit 0\n' "$tmp" > "$tmp/bin/systemctl"
+# systemctl as the script needs it: records the call, and the unit runs from the
+# moment it is started.
+cat > "$tmp/bin/systemctl" <<FAKE
+#!/bin/bash
+echo "systemctl \$*" >> "$tmp/calls"
+case " \$* " in
+    *" --now "*)      touch "$tmp/running" ;;
+    *" is-active "*)  [[ -e "$tmp/running" ]] && echo active || { echo inactive; exit 3; } ;;
+    *" show "*)       [[ -e "$tmp/running" ]] && echo running || echo dead ;;
+esac
+exit 0
+FAKE
 printf '#!/bin/bash\necho "environment=env_123"\n' > "$tmp/bin/journalctl"
 
 proj="$tmp/my_app"; mkdir "$proj"
 home_trusting() {  # $1 = the directory Claude Code already trusts, or empty
-    new_home
+    new_home; rm -f "$tmp/running"
     printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$1" > "$HOME/.claude.json"
     env_file="$HOME/.config/claude-rc/rc-my-app.env"
 }
@@ -43,11 +53,100 @@ check '[[ $rc == 0 ]] && grep -qx "RC_TRUST_WORKDIR=1" "$env_file"' "--trust wri
 init "$proj" --trust --name second
 check '[[ $rc != 0 ]] && grep -q "already serves" "$tmp/out"' "second instance for the same directory is refused"
 
+# ...however the first one spells the directory. systemd takes the last WORKDIR=
+# and drops quotes and trailing blanks.
+home_trusting "$proj"; install_bridge; mkdir -p "$HOME/.config/claude-rc"; ln -s "$proj" "$tmp/link"
+other="$HOME/.config/claude-rc/rc-first.env"
+for line in "WORKDIR=\"$proj\"" "WORKDIR='$proj'" "WORKDIR=$proj  " "WORKDIR=$proj/" "WORKDIR=$tmp/link" "WORKDIR=/elsewhere"$'\n'"WORKDIR=$proj"; do
+    printf '%s\n' "$line" > "$other"; init "$proj"
+    check '[[ $rc != 0 && ! -e "$env_file" ]] && grep -q "first already serves" "$tmp/out"' "...recognised in: ${line//$'\n'/, }"
+done
+printf 'WORKDIR=%s\nWORKDIR=/elsewhere\n' "$proj" > "$other"; init "$proj" --no-start
+check '[[ $rc == 0 ]]' "...and an assignment overridden later does not count"
+
 # 6. A start that fails shows the journal, not just systemctl's exit status.
 home_trusting "$proj"; install_bridge
 printf '#!/bin/bash\n[[ " $* " == *" --now "* ]] && exit 1\nexit 0\n' > "$tmp/bin/systemctl"
 init "$proj"
 check '[[ $rc != 0 ]] && grep -q "last journal lines" "$tmp/out"' "failed start prints the journal"
+
+# --- env file already there ---------------------------------------------------
+cat > "$tmp/bin/systemctl" <<FAKE
+#!/bin/bash
+echo "systemctl \$*" >> "$tmp/calls"
+[[ " \$* " == *" show "* ]] && cat "$tmp/substate"
+[[ " \$* " == *" is-active "* ]] && echo active
+exit 0
+FAKE
+backups() { find "$(dirname "$env_file")" -name '*.bak-*' | wc -l; }
+
+# 7. Without --force an existing file stays as it is.
+home_trusting "$proj"; install_bridge; mkdir -p "$(dirname "$env_file")"; echo dead > "$tmp/substate"
+printf 'WORKDIR=%s\nRC_SILENCE_LIMIT=900\n' "$proj" > "$env_file"; chmod 640 "$env_file"; cp "$env_file" "$tmp/env.before"
+init "$proj"
+check '[[ $rc != 0 ]] && cmp -s "$env_file" "$tmp/env.before" && [[ $(backups) == 0 && ! -s "$tmp/calls" ]] && grep -q "nothing to do" "$tmp/out"' \
+  "existing env file: refuses, touches nothing"
+printf 'WORKDIR=/elsewhere\n' > "$env_file"; init "$proj"
+check '[[ $rc != 0 && "$(cat "$env_file")" == "WORKDIR=/elsewhere" ]] && grep -q "points at /elsewhere" "$tmp/out"' \
+  "env file of another directory: refuses and names it"
+cp "$tmp/env.before" "$env_file"
+
+# 8. With --force the old one is kept as a copy, and the new one is renamed into
+#    place, so that a hard link to the old file still shows the old content.
+ln "$env_file" "$tmp/hardlink"; init "$proj" --force --capacity 3
+check '[[ $rc == 0 ]] && grep -qx "RC_CAPACITY=3" "$env_file" && cmp -s "$env_file".bak-* "$tmp/env.before" && grep -q "\.bak-" "$tmp/out"' \
+  "--force keeps a copy of the old file and names it"
+check 'cmp -s "$tmp/hardlink" "$tmp/env.before" && [[ "$(stat -c %a "$env_file")" == 640 && -z "$(find "$HOME/.config/claude-rc" -name ".rc-*")" ]]' \
+  "...replaces it by a rename, mode kept, nothing left behind"
+init "$proj" --force
+check '[[ $rc == 0 && $(backups) == 2 ]]' "...and a second copy does not overwrite the first"
+mv "$env_file" "$tmp/linked.env"; ln -s "$tmp/linked.env" "$env_file"; init "$proj" --force --capacity 4
+check '[[ $rc == 0 && -L "$env_file" ]] && grep -qx "RC_CAPACITY=4" "$tmp/linked.env"' "...and a symlinked env file stays linked"
+
+# 9. A bridge that is running keeps its old settings; "active" would hide that.
+for substate in running start-post; do
+    echo $substate > "$tmp/substate"; : > "$tmp/calls"; init "$proj" --force
+    check '[[ $rc == 0 ]] && grep -q "systemctl --user restart claude-rc@my-app" "$tmp/out" && ! grep -q ": active" "$tmp/out" && ! grep -qE "restart|--now" "$tmp/calls"' \
+      "running bridge ($substate): says it needs a restart, does not do it"
+done
+
+# --- what is refused before anything is written -------------------------------
+refused() { [[ $rc != 0 && ! -e "$env_file" && ! -s "$tmp/calls" ]]; }
+
+# 10. The unit gets the consent from the env file only, so a variable in the
+#     caller's shell must not make the check here pass.
+home_trusting ""; install_bridge; RC_TRUST_WORKDIR=1 init "$proj"
+check 'refused && grep -q -- "--trust" "$tmp/out" && ! grep -q my_app "$HOME/.claude.json"' "RC_TRUST_WORKDIR=1 in the shell is no consent"
+
+# 11. Trouble with Claude Code's config is not a question of trust.
+for args in "" "--trust"; do
+    for config in missing broken; do
+        home_trusting "$proj"; install_bridge
+        if [[ $config == missing ]]; then rm "$HOME/.claude.json"; else echo '{' > "$HOME/.claude.json"; fi
+        init "$proj" $args
+        check 'refused && grep -qF "$HOME/.claude.json" "$tmp/out" && ! grep -q "once the directory is trusted" "$tmp/out"' "$config config, options '$args': reported, nothing enabled"
+    done
+done
+
+# 12. --spawn worktree needs a repository.
+home_trusting "$proj"; install_bridge; init "$proj" --spawn worktree
+check 'refused && grep -q "needs a git repository" "$tmp/out"' "--spawn worktree outside a repository is refused"
+git init -q "$proj"; init "$proj" --spawn worktree --no-start
+check '[[ $rc == 0 ]] && grep -qx "RC_SPAWN=worktree" "$env_file"' "...and accepted inside one"
+
+# 13. A directory whose name systemd would read as another one from the env file.
+home_trusting "$tmp"; install_bridge
+for suffix in $'\nWORKDIR=_' $'\t.' 'back\slash' 'blank ' $'newline\n'; do
+    mkdir "$tmp/odd$suffix"; init "$tmp/odd$suffix" --name my-app
+    check 'refused && grep -q "directory name" "$tmp/out"' "directory name refused: $(printf %q "odd$suffix")"
+done
+mkdir "$tmp/it's a \$dir"; init "$tmp/it's a \$dir" --name my-app --no-start
+check '[[ $rc == 0 ]] && grep -qxF "WORKDIR=$tmp/it'"'"'s a \$dir" "$env_file"' "blanks, quotes and dollars inside a name are fine"
+
+# 14. CDPATH does not lead to another directory.
+mkdir -p "$tmp/else/rel" "$tmp/cwd/rel"; home_trusting "$tmp"; install_bridge
+( cd "$tmp/cwd" && CDPATH="$tmp/else" bash "$HOME/.local/bin/claude-rc-init" rel --name my-app --no-start ) > "$tmp/out" 2>&1
+check '[[ "$(grep "^WORKDIR=" "$env_file")" == "WORKDIR=$tmp/cwd/rel" ]]' "CDPATH does not change which directory is meant"
 
 init --help
 check '[[ $rc == 0 ]] && grep -q -- "--trust" "$tmp/out" && ! grep -q "set -euo" "$tmp/out"' "--help prints the usage"

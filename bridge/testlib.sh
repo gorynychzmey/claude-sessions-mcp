@@ -37,7 +37,7 @@ new_home() {
 
 export HOME PATH="$tmp/bin"
 unset CLAUDE_CONFIG_DIR CLAUDE_SESSIONS_BIN WORKDIR RC_TRUST_WORKDIR \
-      XDG_CONFIG_HOME XDG_STATE_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+      GIT_DIR GIT_WORK_TREE CDPATH XDG_CONFIG_HOME XDG_STATE_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 hash -r
 for tool in systemctl journalctl claude claude-sessions; do
     [[ "$(type -P "$tool")" == "$tmp/bin/$tool" ]] \
