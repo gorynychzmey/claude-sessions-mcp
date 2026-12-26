@@ -31,6 +31,14 @@ case $SCENARIO in
   # (measured 2026-10-31: gaps up to 165 s), until the client gives up.
   outage)  frame 1 "S"; reconnecting 0s; sleep 30 ;;
   outage_late) frame 0 ""; reconnecting "1m 58s"; sleep 30 ;;
+  # Session titles are free text and may read like the server's own lines.
+  title_outage) for _ in 1 2 3; do frame 1 "$TITLE"; sleep 1; done; exit 0 ;;
+  title_wedged) frame 1 "$TITLE"; sleep 30 ;;
+  title_in_outage) frame 1 "S"; reconnecting 0s; frame 1 "$TITLE" | tail -n +2; sleep 30 ;;
+  short_outage) frame 1 "S"; reconnecting 1s; sleep 0.3; frame 1 "S"; exit 0 ;;
+  steady)  for _ in 1 2 3; do frame 1 "S"; sleep 0.3; done; exit 0 ;;
+  back_line)  frame 1 "S"; reconnecting 0s; printf '[09:15:02] Reconnected after 1s\n'; sleep 5; exit 0 ;;
+  back_frame) frame 1 "S"; reconnecting 0s; frame 1 "S"; sleep 5; exit 0 ;;
   recovered) frame 1 "S"; reconnecting 0s; sleep 1
            printf '[09:15:02] Reconnected after 1s\n'; frame 1 "S"; sleep 5; exit 0 ;;
 esac
@@ -91,5 +99,44 @@ check '[[ $(cat "$tmp/rc") == 75 ]] && (( SECONDS - start < 15 ))' \
 RC_SILENCE_LIMIT=60 RC_OUTAGE_LIMIT=3 run recovered
 check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "terminating" "$tmp/out"' \
   "reconnected -> outage cleared, not killed"
+for scenario in back_line back_frame; do
+  RC_SILENCE_LIMIT=60 RC_OUTAGE_LIMIT=3 run $scenario
+  check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "terminating" "$tmp/out"' "...by either line alone: $scenario"
+done
+
+# 10. Only the server's own lines count, never the title of a session, whichever
+#     of them it resembles.
+for TITLE in "Reconnecting bridge: disconnected 12m" "·|· Reconnecting · retrying in 2s · disconnected 12m 1s"; do
+  export TITLE
+  RC_SILENCE_LIMIT=60 run title_outage
+  check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "terminating" "$tmp/out"' "title is no outage: $TITLE"
+done
+export TITLE="Capacity: 0/8 planning"; run title_wedged
+check '[[ $(cat "$tmp/rc") == 75 ]] && grep -q "terminating wedged server" "$tmp/out"' "title is no capacity: $TITLE"
+for TITLE in "Reconnected after 1s" "Wi-Fi Connected · notes"; do
+  export TITLE
+  RC_SILENCE_LIMIT=60 RC_OUTAGE_LIMIT=3 run title_in_outage
+  check '[[ $(cat "$tmp/rc") == 75 ]] && grep -q "outage limit" "$tmp/out"' "title does not end an outage: $TITLE"
+done
+
+# 11. The user manager may run without a locale, where the glyphs of the status
+#     line are several characters each.
+LC_ALL=C RC_SILENCE_LIMIT=60 RC_OUTAGE_LIMIT=3 run outage
+check '[[ $(cat "$tmp/rc") == 75 ]] && grep -q "outage limit" "$tmp/out"' "outage seen in the C locale"
+LC_ALL=C RC_SILENCE_LIMIT=60 RC_OUTAGE_LIMIT=3 run recovered
+check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "terminating" "$tmp/out"' "reconnect seen in the C locale"
+
+# 12. A limit the shell cannot count with must not take the server down in a
+#     restart loop: the default applies, and the log says so.
+for value in 0 5m 300s 08 -5 "" 99999999999999999999; do
+  RC_SILENCE_LIMIT="$value" run steady
+  check '[[ $(cat "$tmp/rc") == 0 ]] && grep -q "RC_SILENCE_LIMIT.*using 300" "$tmp/out"' "RC_SILENCE_LIMIT='$value': default, and said so"
+  RC_SILENCE_LIMIT=60 RC_OUTAGE_LIMIT="$value" run short_outage
+  check '[[ $(cat "$tmp/rc") == 0 ]] && grep -q "RC_OUTAGE_LIMIT.*using 600" "$tmp/out"' "RC_OUTAGE_LIMIT='$value': default, and said so"
+done
+RC_KEYFRAME_EVERY=1h run steady
+check '[[ $(cat "$tmp/rc") == 0 ]] && grep -q "RC_KEYFRAME_EVERY.*using 3600" "$tmp/out"' "RC_KEYFRAME_EVERY='1h': default, and said so"
+RC_OUTAGE_LIMIT=600 run steady
+check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "using" "$tmp/out"' "valid limits: nothing said"
 
 exit $fail

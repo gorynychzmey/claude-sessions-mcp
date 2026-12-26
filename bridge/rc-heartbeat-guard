@@ -56,11 +56,21 @@
 set -uo pipefail
 
 readonly INSTANCE=${1:-unknown}
-readonly SILENCE_LIMIT=${RC_SILENCE_LIMIT:-300}
-readonly KEYFRAME_EVERY=${RC_KEYFRAME_EVERY:-3600}
-readonly OUTAGE_LIMIT=${RC_OUTAGE_LIMIT:-600}
 
 log() { printf 'rc-heartbeat-guard[%s]: %s\n' "$INSTANCE" "$*"; }
+
+# A value the shell cannot count with (0, 5m, 08) would end this script or fire
+# it at once, and systemd would restart a healthy server over and over. So such a
+# value is replaced by the default, not obeyed. Left in $SECONDS_SET.
+seconds_setting() {  # $1 = variable, $2 = default, $3 = lowest value allowed
+    SECONDS_SET=${!1-$2}
+    [[ $SECONDS_SET =~ ^(0|[1-9][0-9]{0,8})$ ]] && (( SECONDS_SET >= $3 )) && return
+    log "$1='$SECONDS_SET' is not a whole number of seconds from $3 up, using $2"
+    SECONDS_SET=$2
+}
+seconds_setting RC_SILENCE_LIMIT 300 1;   readonly SILENCE_LIMIT=$SECONDS_SET
+seconds_setting RC_OUTAGE_LIMIT 600 1;    readonly OUTAGE_LIMIT=$SECONDS_SET
+seconds_setting RC_KEYFRAME_EVERY 3600 0; readonly KEYFRAME_EVERY=$SECONDS_SET
 
 # Kill the SERVER only, never the process group.
 #
@@ -75,6 +85,20 @@ readonly EXIT_WEDGED=75
 
 readonly REPAINT=$'\e\[[0-9]+A\e\[J'
 readonly ESCAPES=$'(\e\[[0-9;?]*[A-Za-z]|\e\][^\a]*\a)'
+
+# The server's own lines, escapes stripped:
+#   ·✔︎· Connected · proj · master
+#   ·|· Reconnecting · retrying in 2.2s · disconnected 9m 17s
+#   [09:15:02] Reconnected after 1s
+#       Capacity: 1/8 · New sessions will be created in ...
+# Matched from the start of the line, because session titles are free text and
+# may contain any of these words. The glyph between the dots is not counted: in
+# the C locale it is several characters.
+readonly STATUS='^[[:space:]]*·[^[:alnum:]]*·[[:space:]]+'
+readonly RECONNECTING="${STATUS}Reconnecting · .*disconnected (([0-9]+)h ?)?(([0-9]+)m ?)?(([0-9]+)s)?"
+readonly CONNECTED="${STATUS}Connected ·|^[[:space:]]*\\[[0-9:]+\\] Reconnected after "
+readonly CAPACITY='^[[:space:]]*Capacity: ([0-9]+)/'
+readonly LINK=$'\e]8;'    # OSC 8 hyperlink: only the lines with session titles have one
 
 # Text of a banner line without cursor moves, colours and OSC 8 hyperlinks,
 # left in $PLAIN (no command substitution: that would fork per banner line).
@@ -101,21 +125,23 @@ pass() {  # print a server line unless the previous repaint already had it
     # Blank (or escape-only) lines carry nothing to compare, and "" is not a
     # valid associative-array key -- pass them straight through.
     [[ -z $text ]] && { printf '%s\n' "$1"; return; }
-    [[ $text =~ Capacity:\ ([0-9]+)/ ]] && sessions=${BASH_REMATCH[1]}
-    track_outage "$text"
+    if [[ $1 != *"$LINK"* ]]; then
+        [[ $text =~ $CAPACITY ]] && sessions=${BASH_REMATCH[1]}
+        track_outage "$text"
+    fi
     painting[$text]=1
     [[ -n ${shown[$text]+x} ]] || printf '%s\n' "$1"
 }
 
-# "Reconnecting ... disconnected 1h 2m 3s" opens (or dates back) an outage;
-# "Reconnected after Ns" or a "Connected" status line closes it.
+# A "Reconnecting" status line opens (or dates back) an outage; "Reconnected
+# after Ns" or a "Connected" status line closes it.
 track_outage() {
     local t=$1 secs=0
-    if [[ $t =~ Reconnecting.*disconnected\ (([0-9]+)h\ ?)?(([0-9]+)m\ ?)?(([0-9]+)s)? ]]; then
+    if [[ $t =~ $RECONNECTING ]]; then
         secs=$(( ${BASH_REMATCH[2]:-0} * 3600 + ${BASH_REMATCH[4]:-0} * 60 + ${BASH_REMATCH[6]:-0} ))
         (( secs = SECONDS - secs ))
         [[ -z $outage_since ]] || (( secs < outage_since )) && outage_since=$secs
-    elif [[ $t =~ Reconnected\ after|\ Connected\ · ]]; then
+    elif [[ $t =~ $CONNECTED ]]; then
         outage_since=
     fi
 }
