@@ -53,8 +53,8 @@ EnvironmentFile=%h/.config/claude-rc/rc-%i.env
 # `claude remote-control` refuses to start in a directory that has not been
 # trusted, and under systemd that surfaces only as a restart loop in the
 # journal ("Workspace not trusted"). So the start is stopped here instead, with a
-# message that says what to do. Restart=always is expected to retry a failed
-# ExecStartPre too, every RestartSec, so the bridge comes up by itself once the
+# message that says what to do. Restart= covers a failed ExecStartPre too, so
+# systemd retries every RestartSec and the bridge comes up by itself once the
 # directory is trusted; `systemctl --user stop` ends the retries.
 #
 # With RC_TRUST_WORKDIR=1 in the env file this grants the trust, which removes

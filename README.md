@@ -17,6 +17,9 @@ for the verified API surface, how bridge servers are discovered without any
 host-specific configuration, the tools, and the safety rails around spawning
 agents.
 
+Also here, and usable without the server: [a systemd unit](#running-the-bridges-under-systemd)
+that keeps one Remote Control server per project running.
+
 ## Usage
 
 ### Build
@@ -58,6 +61,8 @@ claude mcp add --transport http --scope user sessions http://127.0.0.1:8765/mcp
 | `CLAUDE_SESSIONS_MCP_MAX_SPAWNED` | `6` | Ceiling on sessions this server may have spawned and left active per bridge. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Where Claude Code keeps its config, including bridge pointer files. |
 | `CLAUDE_CREDENTIALS_PATH` | `<CLAUDE_CONFIG_DIR>/.credentials.json` | Path to the claude.ai OAuth credentials file. |
+| `CLAUDE_SESSIONS_TASK_TAG` | `role:scheduled-task` | Tag of the sessions `claude-sessions run` starts. Read by the CLI, so set it where the CLI runs. |
+| `CLAUDE_SESSIONS_TASK_TITLE` | `Scheduled task · {task}` | Title of those sessions; `{task}` is replaced with the task's name. Read by the CLI. |
 
 ### Requirements
 
@@ -98,7 +103,7 @@ of its environment that has no worker, through the same
 `/v1/environments/<env>/bridge/reconnect` call the bridge makes for its own
 anchor, which does not wait for the lease. It waits up to a minute for the
 bridge to show up, so it can run as an `ExecStartPost=` of the unit that runs
-the bridge:
+the bridge (the [unit below](#running-the-bridges-under-systemd) has it):
 
 ```ini
 ExecStartPost=-/path/to/claude-sessions reattach %i
@@ -121,25 +126,29 @@ new model reads the whole conversation without the prompt cache.
 
 `claude-sessions run <instance>--<task>` runs one task from the project's
 `.claude/background/tasks.json`: it spawns a session tagged
-`role:vector-prime` on that bridge, waits for its turn to end (`timeout_min`,
+`role:scheduled-task` on that bridge, waits for its turn to end (`timeout_min`,
 default 60), archives it, prints a JSON report and exits non-zero on failure.
 `model` picks the session's model; without it the bridge's default applies.
+The tag and the title are settings (`CLAUDE_SESSIONS_TASK_TAG`,
+`CLAUDE_SESSIONS_TASK_TITLE`), for hooks that treat such sessions differently.
+In a systemd unit, quote a title with spaces:
+`Environment="CLAUDE_SESSIONS_TASK_TITLE=Night shift · {task}"`.
 
 A task can declare a `precheck`, a shell command run in the project directory
 (with `WORKDIR` set) before anything is spawned. Its stdout lists the work
 there is. The run is skipped (`outcome: "skipped"`, exit 0) when that output is
 empty, or identical to what it was at the last successful run; state lives in
-`$XDG_STATE_HOME/vector-task/<instance>--<task>.json`, written only after a
-successful run, so failed work is retried on the next firing. A precheck that
+`$XDG_STATE_HOME/claude-sessions-mcp/tasks/<instance>--<task>.json`, written
+only after a successful run, so failed work is retried on the next firing. A precheck that
 exits non-zero, or runs over 60 s, lets the task run as if it had none.
 `precheck_max_skip_h` forces a run when that many hours passed since the last
 real one, as a guard against a precheck that wrongly reports no work.
 
 ```json
-"zabbix-watch": {
-  "cron": "*/30 * * * *", "prompt_file": "zabbix-watch.md",
+"alert-watch": {
+  "cron": "*/30 * * * *", "prompt_file": "alert-watch.md",
   "model": "claude-haiku-4-5",
-  "precheck": "$HOME/dev/.config/claude-background/prechecks/zabbix-watch.sh",
+  "precheck": ".claude/background/alert-watch-precheck.sh",
   "precheck_max_skip_h": 24
 }
 ```
@@ -148,9 +157,10 @@ real one, as a guard against a precheck that wrongly reports no work.
 
 `claude-sessions dispatch <instance> <title>` starts a session tagged
 `role:dispatcher` with the prompt from stdin, prints its id and returns at once.
-The Primes hook gives such a session no name until it takes the task. Used by
-the `primes-desk` service (repo `primes-mcp`). The `spawn_session` tool does not
-take tags, so a session cannot give another one a role.
+It is meant for a service that receives requests and needs a session to decide
+who takes each one; the tag lets hooks tell such a session from a worker. The
+`spawn_session` tool does not take tags, so a session cannot give another one a
+role.
 
 ### Safety rails
 
@@ -163,6 +173,127 @@ take tags, so a session cannot give another one a role.
   the spawn is refused rather than allowed.
 - Every created session is tagged `mcp:claude-sessions-mcp` and
   `spawned-by:<caller>`.
+
+## Running the bridges under systemd
+
+Everything above needs a running Remote Control server ("bridge") per project.
+`bridge/` holds a systemd user unit for them, `claude-rc@<name>.service`, and the
+scripts it uses. `claude remote-control` on its own has failure modes that
+`Restart=on-failure` does not see; the unit handles these:
+
+- **A wedged server.** After a network flap a server can stay alive, silent and
+  disconnected for good. `rc-heartbeat-guard` reads its output and stops it
+  after `RC_SILENCE_LIMIT` seconds of silence with a session attached; systemd
+  starts it again.
+- **A long outage.** After 12 minutes offline the server exits with status 0 and
+  drops its environment, so its link and sessions are lost. The guard restarts it
+  before that, which keeps the environment.
+- **A flooded journal.** The banner is repainted every second; only lines that
+  changed reach the journal, plus the whole banner once an hour.
+- **Leftover anchor sessions.** The session a server creates for itself on a
+  first start is archived by `rc-anchor-archive`; the environment stays.
+- **Sessions without a worker after a restart.** `claude-sessions reattach` hands
+  them back.
+
+The measurements behind each of these are in the comments of the files.
+
+### Install
+
+Needs Linux with systemd, `jq`, `pgrep` and `python3`, Claude Code at
+`~/.local/bin/claude`, and this repository's CLI next to it:
+
+```bash
+npm install && npm run build
+ln -s "$PWD/dist/cli.js" ~/.local/bin/claude-sessions
+bridge/install.sh            # --dry-run shows what it would do
+loginctl enable-linger       # to keep bridges running while you are logged out
+```
+
+The installer puts the unit into `~/.config/systemd/user` and the scripts into
+`~/.local/bin`, and runs `daemon-reload`. It never enables, starts or restarts
+anything. A file it did not write itself and that differs is copied to
+`<file>.bak-<time>` first.
+
+The settings of each bridge live in `rc-<name>.env`, by default in
+`~/.config/claude-rc`. `--env-dir DIR` picks another directory. It is written into
+the installed unit, and `claude-rc-init` reads it from there, so change it with
+the installer and not with a drop-in.
+
+To install for another user from a script, run
+`bridge/install.sh --dest-home <their home>` as that user; run as root, it leaves
+root-owned files behind that you have to `chown`. `systemctl` is not called then.
+Write an `--env-dir` inside that home out in full, or as `'%h/...'`: your shell
+expands `~` to your own home.
+
+### Add a project
+
+```bash
+claude-rc-init ~/src/my_app             # instance "my-app"
+claude-rc-init ~/src/my_app --trust     # if Claude Code does not trust it yet
+```
+
+This writes the env file, enables and starts `claude-rc@my-app`, and prints the
+link to the environment. `--help` lists the options. Run one server per
+directory: two archive each other's sessions.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `WORKDIR` | required | The project directory, absolute. |
+| `RC_SPAWN` | `same-dir` | `same-dir` or `worktree` (needs a git repository). |
+| `RC_CAPACITY` | `8` | Sessions at a time, scheduled task runs included. |
+| `RC_TRUST_WORKDIR` | `0` | `1` lets the unit mark `WORKDIR` as trusted, see below. |
+| `RC_SILENCE_LIMIT` | `300` | Seconds of silence, with a session attached, after which the server counts as wedged. |
+| `RC_OUTAGE_LIMIT` | `600` | Seconds offline after which the server is restarted. Keep it below 720. |
+| `RC_KEYFRAME_EVERY` | `3600` | Seconds between full banners in the journal. |
+
+An edited env file takes effect at the next restart of the bridge.
+
+### Trust
+
+Claude Code asks once per directory whether you trust it, and
+`claude remote-control` refuses to serve a directory that is not trusted.
+
+**Trusting a directory lets it run code as you.** Claude Code then loads the
+directory's `.claude/`: settings, hooks, MCP servers, skills and agents. Hooks
+and MCP servers are commands that start without another question. Trust covers
+everything beneath the directory too, and it is recorded in Claude Code's own
+config, so it holds for every later session there and not only for the bridge.
+
+So the unit does not grant it unasked:
+
+- A directory that is trusted already starts, with or without the setting.
+- With `RC_TRUST_WORKDIR=1` (what `claude-rc-init --trust` writes) the unit marks
+  `WORKDIR` as trusted in place of the dialog. Read the directory's `.claude/`
+  before you set it. Removing the line later does not take the trust back.
+- Otherwise the start fails at once, and the journal says what to do: run
+  `claude` there once and accept the dialog, or give the consent above. systemd
+  keeps retrying every 10 s, so the bridge comes up by itself after that;
+  `systemctl --user stop claude-rc@<name>` ends the retries. `claude-rc-init`
+  checks beforehand and refuses without writing anything.
+
+### Restarts
+
+A restart, by you or by the guard, **kills the workers of all sessions of that
+bridge**, and a turn in progress is cut short. The sessions themselves survive:
+the environment and its link stay the same, and `reattach` hands every live
+session back to the new server, so that it gets a worker again.
+
+`systemctl --user stop` stops a bridge for good; any other exit is followed by a
+new start after 10 s.
+
+### Update and uninstall
+
+To update, pull, run `npm install && npm run build` and `bridge/install.sh`
+again. The env directory is kept unless you name another one; if you do, move the
+env files yourself. Running bridges go on with the old version until their next
+restart, including one by the guard. Restart them when their sessions are idle.
+
+To uninstall, for every instance `systemctl --user disable --now claude-rc@<name>`,
+then delete `~/.config/systemd/user/claude-rc@.service`; `claude-rc-init`,
+`claude-trust`, `rc-heartbeat-guard` and `rc-anchor-archive` in `~/.local/bin`;
+`~/.local/state/claude-rc`; and the env files. Finish with
+`systemctl --user daemon-reload`. Directories stay trusted; that is recorded in
+`~/.claude.json` as `hasTrustDialogAccepted`.
 
 ## Releasing
 
@@ -183,8 +314,8 @@ Pushing the tag opens a **draft** release with generated notes
 and publish it by hand. Nothing else reacts to a tag: there is no build to
 trigger and nothing to deploy.
 
-Every push and pull request runs the build and the test suite
-(`.github/workflows/ci.yml`).
+Every push and pull request runs the build, the test suite (`npm test`) and the
+shell tests of `bridge/` (`npm run test:bridge`); see `.github/workflows/ci.yml`.
 
 Inside Claude Code, `/build [patch|minor|major|X.Y.Z]` walks the whole cycle:
 release script, tag push, both workflows, the draft notes, and a restart of the
