@@ -26,22 +26,19 @@
 # (KillMode=control-group, see the unit), so it must never fire on a server
 # that is merely busy.
 #
-# IDLE IS NOT A WEDGE (measured 2026-09-28..30): the server
-# repaints only while a session is attached. With "Capacity: 0/N" it goes
+# IDLE IS NOT A WEDGE (measured 2026-09-28..30): the server repaints only while a session is attached. With "Capacity: 0/N" it goes
 # quiet and is perfectly healthy -- a client attached instantly after 3.5
 # silent minutes. Treating that as a wedge killed one idle bridge 43 times in a
 # row on 2026-09-28. So silence counts only while the last banner showed at
 # least one session. An idle server that did wedge costs nothing but new
 # attaches, and a scheduled task that cannot spawn fails loudly on its own.
 #
-# JOURNAL: the once-a-second repaint was 99.8% of the user
-# journal and pushed everything else out of journald's 4G within days. Each
+# JOURNAL: the once-a-second repaint was 99.8% of the user journal and pushed everything else out of journald's 4G within days. Each
 # repaint starts with ESC[nA ESC[J; a line reaches the journal only if its
 # text (escapes stripped) was not in the previous repaint. Once an hour the
 # whole banner is let through, so the journal always shows the current state.
 #
-# OUTAGE (2026-10-31): a real outage is not silent, but it is
-# not endless either. After 12 minutes unreachable the client prints "Server
+# OUTAGE (2026-10-31): a real outage is not silent, but it is not endless either. After 12 minutes unreachable the client prints "Server
 # unreachable for 12 minutes, giving up.", shuts its sessions down and exits 0
 # -- and that clean exit drops its environment: the next start registers a new
 # env id and reattaches nothing. Five bridges went that way at once and, exit 0

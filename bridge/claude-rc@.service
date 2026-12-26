@@ -68,8 +68,7 @@ ExecStartPre=/bin/sh -c 'exec "$HOME/.local/bin/claude-trust" --ensure "$WORKDIR
 # no state and skips — it never mistakes that for "nothing to compare against".
 ExecStartPre=-%h/.local/bin/rc-anchor-archive save
 ExecStartPost=-%h/.local/bin/rc-anchor-archive archive
-# Hand the new bridge back the sessions the old one held. A
-# stopped bridge keeps its sessions' work leases, and on start it re-queues
+# Hand the new bridge back the sessions the old one held. A stopped bridge keeps its sessions' work leases, and on start it re-queues
 # only the anchor its pointer names: every other session had no worker for ~6
 # minutes and then until a client re-opened it -- the "Remote Control
 # disconnected" seen after restarting a bridge on 2026-09-30. Runs after
@@ -81,8 +80,9 @@ TimeoutStartSec=150
 
 # The server's stdout runs through rc-heartbeat-guard, which restarts the unit
 # when the stream goes quiet. Measured 2026-09-18: a NIC link flap left all six
-# servers of a machine alive but wedged — each printed "Reconnected after Ns" and then never
-# spoke again, while the cloud side reported disconnected. Nothing exits in that
+# servers of a machine alive but wedged — each printed "Reconnected after Ns"
+# and then never spoke again, while the cloud side reported disconnected.
+# Nothing exits in that
 # state, so Restart= alone cannot see it. A healthy server repaints
 # its banner once a second, so silence is a reliable signal; during a REAL
 # outage it is not silent (it prints a "Reconnecting" line every second), which
