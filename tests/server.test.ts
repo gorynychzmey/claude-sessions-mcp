@@ -17,6 +17,20 @@ describe("loadConfig", () => {
       .toBe("/srv/reg");
   });
 
+  it("labels scheduled task sessions neutrally unless told otherwise", () => {
+    const config = loadConfig({ HOME: "/h" } as NodeJS.ProcessEnv);
+    expect(config.taskLabels).toEqual({ tag: "role:scheduled-task", title: "Scheduled task · {task}" });
+    expect(config.taskStateDir).toBe("/h/.local/state/claude-sessions-mcp/tasks");
+
+    expect(loadConfig({
+      HOME: "/h", CLAUDE_SESSIONS_TASK_TAG: "role:night-shift", CLAUDE_SESSIONS_TASK_TITLE: "Night · {task}",
+    } as NodeJS.ProcessEnv).taskLabels).toEqual({ tag: "role:night-shift", title: "Night · {task}" });
+    // `VAR=` in a unit or env file means "not set", not "an empty tag".
+    expect(loadConfig({
+      HOME: "/h", CLAUDE_SESSIONS_TASK_TAG: "", CLAUDE_SESSIONS_TASK_TITLE: "",
+    } as NodeJS.ProcessEnv).taskLabels).toEqual(config.taskLabels);
+  });
+
   it("takes overrides from the environment", () => {
     const config = loadConfig({
       HOME: "/home/example", PORT: "9000",

@@ -1431,14 +1431,14 @@ describe("spawn_session", () => {
     const { toolDeps, createSession, postUserMessage } = deps();
 
     const result = await spawnSession(toolDeps, {
-      instance: "alpha", prompt: "review the diff", caller: "alpha-prime",
+      instance: "alpha", prompt: "review the diff", caller: "alpha-lead",
     });
 
     expect(result.session_id).toBe("s-new");
     expect(createSession).toHaveBeenCalledWith({
       environmentId: "env-1",
       title: "review the diff",
-      tags: [SERVER_TAG, "spawned-by:alpha-prime"],
+      tags: [SERVER_TAG, "spawned-by:alpha-lead"],
       effort: "medium",
       permissionMode: "auto",
     });

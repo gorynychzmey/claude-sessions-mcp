@@ -2,7 +2,6 @@
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SessionsApi } from "./api.js";
@@ -83,19 +82,20 @@ function productionDeps(): CliDeps {
     exec: execPrecheck,
     readState: async (key: string): Promise<GateState | null> => {
       try {
-        return JSON.parse(await readFile(join(gateStateDir(), `${key}.json`), "utf8")) as GateState;
+        return JSON.parse(await readFile(join(config.taskStateDir, `${key}.json`), "utf8")) as GateState;
       } catch {
         return null;
       }
     },
     writeState: async (key: string, value: GateState) => {
-      const dir = gateStateDir();
+      const dir = config.taskStateDir;
       await mkdir(dir, { recursive: true });
       const tmp = join(dir, `.${key}.json.tmp`);
       await writeFile(tmp, `${JSON.stringify(value)}\n`);
       await rename(tmp, join(dir, `${key}.json`));
     },
     now: () => Date.now(),
+    taskLabels: config.taskLabels,
   };
   return {
     api,
@@ -111,10 +111,6 @@ function productionDeps(): CliDeps {
     write: (s) => process.stdout.write(s),
     warn: (s) => process.stderr.write(s),
   };
-}
-
-function gateStateDir(): string {
-  return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "vector-task");
 }
 
 /**

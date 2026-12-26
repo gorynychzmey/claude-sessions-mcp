@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseTarget, runTask, VECTOR_TAG } from "../src/run.js";
+import { parseTarget, runTask } from "../src/run.js";
 import { memoryRegistry } from "../src/registry.js";
 import type { RunDeps } from "../src/run.js";
 
@@ -26,6 +26,7 @@ interface GateOpts {
   precheck?: { code: number; stdout: string } | Error;
   state?: Record<string, { fingerprint: string; ranAt: number }>;
   now?: number;
+  labels?: { tag: string; title: string };
 }
 
 function makeDeps(opts: { frames?: unknown[]; bridges?: typeof bridge[]; archiveFails?: boolean } & GateOpts = {}) {
@@ -59,37 +60,49 @@ function makeDeps(opts: { frames?: unknown[]; bridges?: typeof bridge[]; archive
     readState: async (key: string) => state[key] ?? null,
     writeState: async (key: string, value: { fingerprint: string; ranAt: number }) => { state[key] = value; },
     now: () => opts.now ?? 1_000_000_000_000,
+    taskLabels: opts.labels ?? { tag: "role:scheduled-task", title: "Scheduled task · {task}" },
   } as unknown as RunDeps;
   return { deps, createSession, postUserMessage, archiveSession, exec, state };
 }
 
 describe("parseTarget", () => {
   it("accepts the systemd instance form and the two-argument form", () => {
-    expect(parseTarget(["vts--ci-monitor"])).toEqual({ instance: "vts", task: "ci-monitor" });
-    expect(parseTarget(["personal-doctor--code-review"]))
-      .toEqual({ instance: "personal-doctor", task: "code-review" });
-    expect(parseTarget(["vts", "ci-monitor"])).toEqual({ instance: "vts", task: "ci-monitor" });
+    expect(parseTarget(["beta--ci-monitor"])).toEqual({ instance: "beta", task: "ci-monitor" });
+    expect(parseTarget(["my-app--code-review"]))
+      .toEqual({ instance: "my-app", task: "code-review" });
+    expect(parseTarget(["beta", "ci-monitor"])).toEqual({ instance: "beta", task: "ci-monitor" });
   });
   it("rejects anything else", () => {
-    expect(() => parseTarget(["vts"])).toThrow(/instance--task/);
+    expect(() => parseTarget(["beta"])).toThrow(/instance--task/);
     expect(() => parseTarget([])).toThrow(/instance--task/);
   });
 });
 
 describe("runTask", () => {
-  it("spawns a tagged Vector session, waits for its result, archives it and reports success", async () => {
+  it("spawns a tagged session, waits for its result, archives it and reports success", async () => {
     const { deps, createSession, postUserMessage, archiveSession } = makeDeps({ frames: [resultFrame(false)] });
 
     const report = await runTask(deps, "alpha", "ci-monitor");
 
     expect(report).toMatchObject({ ok: true, sessionId: "s-1", outcome: "result" });
     expect(createSession).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Вектор Прайм · ci-monitor",
-      tags: ["mcp:claude-sessions-mcp", "spawned-by:vector-task", VECTOR_TAG],
+      title: "Scheduled task · ci-monitor",
+      tags: ["mcp:claude-sessions-mcp", "spawned-by:scheduled-task", "role:scheduled-task"],
       permissionMode: "auto",
     }));
     expect(postUserMessage.mock.calls[0][1]).toContain("/srv/alpha/.claude/background/ci-monitor.md");
     expect(archiveSession).toHaveBeenCalledWith("s-1");
+  });
+
+  it("takes the session's tag and title from the configuration", async () => {
+    const { deps, createSession } = makeDeps({
+      frames: [resultFrame(false)], labels: { tag: "role:night-shift", title: "{task} ($& {task})" },
+    });
+    await runTask(deps, "alpha", "ci-monitor");
+    expect(createSession).toHaveBeenCalledWith(expect.objectContaining({
+      title: "ci-monitor ($& ci-monitor)",
+      tags: ["mcp:claude-sessions-mcp", "spawned-by:scheduled-task", "role:night-shift"],
+    }));
   });
 
   it("passes the task's model through", async () => {

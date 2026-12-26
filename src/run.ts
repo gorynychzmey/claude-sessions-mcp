@@ -2,9 +2,17 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { archiveSession, requireInstance, spawnSession, waitForIdle, type ToolDeps } from "./tools.js";
 
-/** Marks a session as a Vector Prime task run; the Primes hook keys on it. */
-export const VECTOR_TAG = "role:vector-prime";
-/** A session that decides who takes a request; the Primes hook gives it no name. */
+/** How the session of a task run is marked, for hooks and people to tell it by. */
+export interface TaskLabels {
+  tag: string;
+  /** `{task}` is replaced with the task's name. */
+  title: string;
+}
+export const DEFAULT_TASK_LABELS: TaskLabels = {
+  tag: "role:scheduled-task",
+  title: "Scheduled task · {task}",
+};
+/** Marks a session that decides who takes a request, so that hooks can tell it from a worker. */
 export const DISPATCHER_TAG = "role:dispatcher";
 export const DEFAULT_TIMEOUT_MIN = 60;
 /** A precheck is a cheap shell probe; anything slower is treated as failed. */
@@ -37,6 +45,7 @@ export interface RunDeps extends ToolDeps {
   readState(key: string): Promise<GateState | null>;
   writeState(key: string, value: GateState): Promise<void>;
   now(): number;
+  taskLabels: TaskLabels;
 }
 
 export interface RunReport {
@@ -46,7 +55,7 @@ export interface RunReport {
   detail: string;
 }
 
-/** `vts--ci-monitor` (systemd instance) or `vts ci-monitor`. */
+/** `alpha--ci-monitor` (systemd instance) or `alpha ci-monitor`. */
 export function parseTarget(args: string[]): { instance: string; task: string } {
   if (args.length === 2 && args[0] && args[1]) return { instance: args[0], task: args[1] };
   const [one] = args;
@@ -120,12 +129,12 @@ export async function runTask(deps: RunDeps, instance: string, task: string): Pr
 
   const { session_id } = await spawnSession(deps, {
     instance,
-    title: `Вектор Прайм · ${task}`,
+    title: deps.taskLabels.title.replaceAll("{task}", () => task),
     prompt: `Background task ${task} firing. Read \`${promptPath}\` and follow it exactly. ` +
       "Be terse. End your turn cleanly.",
-    caller: "vector-task",
+    caller: "scheduled-task",
     permission_mode: "auto",
-    tags: [VECTOR_TAG],
+    tags: [deps.taskLabels.tag],
     model: spec.model,
   });
 

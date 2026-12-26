@@ -8,6 +8,7 @@ import { VERSION } from "./version.js";
 import { createTokenReader } from "./credentials.js";
 import { defaultDiscoveryDeps } from "./discovery.js";
 import { fileRegistry } from "./registry.js";
+import { DEFAULT_TASK_LABELS, type TaskLabels } from "./run.js";
 import {
   ALLOWED_PERMISSION_MODES, archiveSession, deleteSession, listInstances, listSessions,
   readSession, sendMessage, setModel, spawnSession, unarchiveSession, waitForIdle, type ToolDeps,
@@ -21,6 +22,10 @@ export interface ServerConfig {
   maxSpawned: number;
   /** Where the spawn registry lives; shared by the server and the CLI. */
   stateDir: string;
+  /** What `claude-sessions run` remembers about the last run of each task. */
+  taskStateDir: string;
+  /** Tag and title of the sessions `claude-sessions run` starts. */
+  taskLabels: TaskLabels;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv): ServerConfig {
@@ -31,6 +36,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): ServerConfig {
       `Refusing to bind ${host}: this server spawns agents and is meant for the loopback interface only.`,
     );
   }
+  const ownState = join(env.XDG_STATE_HOME || join(home, ".local", "state"), "claude-sessions-mcp");
   const claudeConfigDir = env.CLAUDE_CONFIG_DIR ?? join(home, ".claude");
   return {
     host,
@@ -38,8 +44,12 @@ export function loadConfig(env: NodeJS.ProcessEnv): ServerConfig {
     credentialsPath: env.CLAUDE_CREDENTIALS_PATH ?? join(claudeConfigDir, ".credentials.json"),
     claudeConfigDir,
     maxSpawned: Number(env.CLAUDE_SESSIONS_MCP_MAX_SPAWNED ?? 6),
-    stateDir: env.CLAUDE_SESSIONS_MCP_STATE_DIR ??
-      join(env.XDG_STATE_HOME || join(home, ".local", "state"), "claude-sessions-mcp", "spawned"),
+    stateDir: env.CLAUDE_SESSIONS_MCP_STATE_DIR ?? join(ownState, "spawned"),
+    taskStateDir: join(ownState, "tasks"),
+    taskLabels: {
+      tag: env.CLAUDE_SESSIONS_TASK_TAG || DEFAULT_TASK_LABELS.tag,
+      title: env.CLAUDE_SESSIONS_TASK_TITLE || DEFAULT_TASK_LABELS.title,
+    },
   };
 }
 
