@@ -18,6 +18,7 @@
 # is remembered as checksums in ~/.local/state/claude-rc/installed.sha256.
 
 set -euo pipefail
+unset CDPATH    # with it, cd may enter another directory, and prints where it went
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UNIT="claude-rc@.service"
@@ -157,6 +158,18 @@ for tool in claude claude-sessions; do
     [[ -x "$bin_dir/$tool" ]] || echo "note: the unit runs $bin_dir/$tool, which is not there yet" >&2
 done
 
+# claude-sessions starts through `env node`, and a unit gets the PATH of the user
+# manager. Fails only when that PATH is known and has no node.
+manager_finds_node() {
+    local path dir dirs
+    path="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^PATH=//p')" || return 0
+    # $'...' is how a value with special characters is printed; not decoded here.
+    [[ -n "$path" && "$path" != \$* ]] || return 0
+    IFS=: read -ra dirs <<< "$path"
+    for dir in "${dirs[@]}"; do [[ -f "$dir/node" && -x "$dir/node" ]] && return 0; done
+    return 1
+}
+
 if [[ -n "$dest_home" ]]; then
     echo "systemctl not called; that user has to run: systemctl --user daemon-reload"
 elif (( dry )); then
@@ -164,5 +177,7 @@ elif (( dry )); then
 else
     systemctl --user daemon-reload \
         || die "the files are in place, but \`systemctl --user daemon-reload\` failed; run it in the session of this user"
+    manager_finds_node \
+        || echo "note: node is not on the PATH of the systemd user manager, so the unit cannot run claude-sessions; see \"Install\" in the README" >&2
 fi
 echo "Nothing was started or restarted. A running bridge takes the new version at its next restart."

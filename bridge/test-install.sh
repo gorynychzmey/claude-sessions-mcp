@@ -24,8 +24,8 @@ check 'grep -qF "$HOME/.local/bin/claude-trust" "$tmp/out" && grep -qF "$(unit_o
 new_home; install_bridge
 check '[[ $rc == 0 ]] && scripts_match "$HOME"' "first installation: scripts in place and executable"
 check '[[ "$(env_line)" == "EnvironmentFile=%h/.config/claude-rc/rc-%i.env" ]]' "default env dir"
-check '[[ "$(cat "$tmp/calls")" == "systemctl --user daemon-reload" ]]' \
-  "only daemon-reload is called: nothing enabled, started or restarted"
+check '[[ "$(cat "$tmp/calls")" == "systemctl --user daemon-reload"$'"'\\n'"'"systemctl --user show-environment" ]]' \
+  "daemon-reload and a look at the environment: nothing enabled, started or restarted"
 check 'grep -qi "next restart" "$tmp/out"' "says when running bridges take the new version"
 
 # 3. A repeated run changes nothing and keeps no copies.
@@ -112,7 +112,27 @@ for args in "--env-dir relative/dir" "--env-dir" "--env-dir /a[b" "--dest-home $
     check '[[ $rc != 0 && $rc != 127 && -z "$(ls -A "$HOME")" ]]' "refused: $args"
 done
 
-# 13. No user systemd to talk to: the files are in place, the failure is not hidden.
+# 13. The CLI starts through `env node`, with the PATH of the user manager, which
+#     is not the one of the shell this runs in.
+mkdir -p "$tmp/node bin" "$tmp/no-node"
+printf '#!/bin/bash\n' > "$tmp/node bin/node"; chmod +x "$tmp/node bin/node"
+manager_env() { printf '#!/bin/bash\n[[ "$*" == *show-environment* ]] && cat "%s/manager-env"\nexit 0\n' "$tmp" > "$tmp/bin/systemctl"; printf '%s\n' "$@" > "$tmp/manager-env"; }
+noted() { grep -q "note: node is not on the PATH" "$tmp/out"; }
+manager_env "LANG=C" "PATH=$tmp/no-node:/nonexistent"; new_home; install_bridge
+check '[[ $rc == 0 ]] && noted' "node missing from the manager's PATH: note"
+manager_env "PATH=$tmp/no-node:$tmp/node bin"; new_home; install_bridge
+check '[[ $rc == 0 ]] && ! noted' "node on it: no note"
+for line in "LANG=C" "PATH=\$'/odd\\tdir'"; do
+    manager_env "$line"; new_home; install_bridge
+    check '[[ $rc == 0 ]] && ! noted' "cannot tell from '$line': no note"
+done
+
+# 14. CDPATH does not lead to another directory.
+new_home; mkdir -p "$tmp/cd/$(basename "$here")"
+( cd "$here/.." && CDPATH="$tmp/cd" bash "$(basename "$here")/install.sh" ) > "$tmp/out" 2>&1; rc=$?
+check '[[ $rc == 0 ]] && scripts_match "$HOME"' "CDPATH does not change what is installed"
+
+# 15. No user systemd to talk to: the files are in place, the failure is not hidden.
 new_home; printf '#!/bin/bash\nexit 1\n' > "$tmp/bin/systemctl"
 install_bridge
 check '[[ $rc != 0 ]] && scripts_match "$HOME" && grep -q "daemon-reload" "$tmp/out"' "failed daemon-reload is reported"
