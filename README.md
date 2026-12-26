@@ -203,7 +203,7 @@ Before the first bridge:
 
 - Linux with systemd, `jq`, `pgrep` and `python3`, and Claude Code at
   `~/.local/bin/claude`.
-- **Sign in, and run `claude remote-control` once by hand** as the user the bridges
+- **Sign in to Claude Code, and run `claude remote-control` once by hand** as the user the bridges
   will run as. It asks for confirmation the first time, and under systemd nobody
   can answer.
 - **`node` on the `PATH` of the systemd user manager**, which is not the `PATH` of
@@ -316,7 +316,8 @@ new start after 10 s.
 Coming from 0.5.2 or earlier, or from a `claude-rc@.service` of your own:
 
 1. **Set the task labels first, if anything depends on them.** The default tag and
-   title of `claude-sessions run` have changed. `CLAUDE_SESSIONS_TASK_TAG` and
+   title of `claude-sessions run` are now `role:scheduled-task` and
+   `Scheduled task · {task}`. `CLAUDE_SESSIONS_TASK_TAG` and
    `CLAUDE_SESSIONS_TASK_TITLE`, set where the CLI runs (the unit of your scheduled
    tasks), keep the old ones. To see what they were:
 

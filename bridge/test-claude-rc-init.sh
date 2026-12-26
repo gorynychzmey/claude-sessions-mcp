@@ -32,6 +32,7 @@ check '[[ $rc != 0 && ! -s "$tmp/calls" ]] && grep -q "install.sh" "$tmp/out"' "
 home_trusting "$proj"; install_bridge; init "$proj"
 check '[[ $rc == 0 && "$(grep "^WORKDIR=" "$env_file")" == "WORKDIR=$proj" ]]' "default directory"
 check '[[ -e "$env_file" ]] && ! grep -q "^RC_TRUST_WORKDIR" "$env_file"' "no consent written unasked"
+check '[[ "$(stat -c %a "$env_file")" == "$(printf %o $(( 0666 & ~$(umask) )))" ]]' "a new env file has the usual mode"
 check 'grep -q "enable --now claude-rc@my-app.service" "$tmp/calls" && grep -q "environment=env_123" "$tmp/out"' "enabled, started, link printed"
 home_trusting "$proj"; install_bridge --env-dir "$HOME/50% off/rc"; init "$proj" --no-start
 check '[[ $rc == 0 && -e "$HOME/50% off/rc/rc-my-app.env" ]]' "directory taken from the unit, specifiers expanded"

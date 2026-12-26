@@ -33,6 +33,7 @@ case $SCENARIO in
   outage_late) frame 0 ""; reconnecting "1m 58s"; sleep 30 ;;
   # Session titles are free text and may read like the server's own lines.
   title_outage) for _ in 1 2 3; do frame 1 "$TITLE"; sleep 1; done; exit 0 ;;
+  log_outage) for _ in 1 2 3; do frame 1 "S"; printf '[09:15:02] Session failed: %s\n' "$TITLE"; sleep 1; done; exit 0 ;;
   title_wedged) frame 1 "$TITLE"; sleep 30 ;;
   title_in_outage) frame 1 "S"; reconnecting 0s; frame 1 "$TITLE" | tail -n +2; sleep 30 ;;
   short_outage) frame 1 "S"; reconnecting 1s; sleep 0.3; frame 1 "S"; exit 0 ;;
@@ -111,6 +112,9 @@ for TITLE in "Reconnecting bridge: disconnected 12m" "·|· Reconnecting · retr
   RC_SILENCE_LIMIT=60 run title_outage
   check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "terminating" "$tmp/out"' "title is no outage: $TITLE"
 done
+# The same without a link, in the middle of a log line of the server.
+RC_SILENCE_LIMIT=60 run log_outage
+check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "terminating" "$tmp/out"' "words inside a log line are no outage"
 export TITLE="Capacity: 0/8 planning"; run title_wedged
 check '[[ $(cat "$tmp/rc") == 75 ]] && grep -q "terminating wedged server" "$tmp/out"' "title is no capacity: $TITLE"
 for TITLE in "Reconnected after 1s" "Wi-Fi Connected · notes"; do
@@ -136,7 +140,7 @@ for value in 0 5m 300s 08 -5 "" 99999999999999999999; do
 done
 RC_KEYFRAME_EVERY=1h run steady
 check '[[ $(cat "$tmp/rc") == 0 ]] && grep -q "RC_KEYFRAME_EVERY.*using 3600" "$tmp/out"' "RC_KEYFRAME_EVERY='1h': default, and said so"
-RC_OUTAGE_LIMIT=600 run steady
+RC_SILENCE_LIMIT=999999999 RC_OUTAGE_LIMIT=600 run steady
 check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "using" "$tmp/out"' "valid limits: nothing said"
 
 exit $fail

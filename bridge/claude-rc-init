@@ -150,7 +150,7 @@ case $trust_rc in
 esac
 
 mkdir -p "$ENV_DIR"
-env_mode=600
+env_mode="$(printf %o $(( 0666 & ~$(umask) )))"    # mktemp below makes it 600
 if [[ -e "$env_file" ]]; then
     env_mode="$(stat -Lc %a "$env_file")"
     base="$env_file.bak-$(date +%Y%m%d-%H%M%S)" copy="$base" n=0
