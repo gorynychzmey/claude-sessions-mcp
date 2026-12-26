@@ -8,6 +8,9 @@
 #                      succeeds when the directory is trusted, and grants trust
 #                      only with RC_TRUST_WORKDIR=1 in the environment
 #
+# Exit status: 0 trusted, 1 not trusted or not done, 2 when Claude Code's config
+# is missing, unreadable or broken.
+#
 # Equivalent to running `claude` in the directory once and accepting the trust
 # dialog. Claude Code itself names this as the alternative; its own error says:
 #
@@ -33,13 +36,12 @@
 # and has to be trusted on its own. Check with --check before assuming.
 
 set -euo pipefail
+unset CDPATH    # with it, cd may enter another directory, and prints where it went
 
 CONFIG="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
 
+# Exit status: 1 not trusted or not done, 2 the config itself cannot be used.
 die() { echo "claude-trust: $*" >&2; exit 1; }
-
-[[ -f "$CONFIG" ]] || die "config not found: $CONFIG"
-command -v python3 >/dev/null || die "python3 is required"
 
 usage() {
     sed -n '/^# Usage:/,/^#$/p' "$0" | sed 's/^# \?//'
@@ -50,80 +52,27 @@ usage() {
 # stays where it is in some bash versions, and under systemd that is the home
 # directory, so an unset WORKDIR would have trusted everything beneath it.
 resolve() {
+    local path
     [[ -n "$1" ]] || die "empty directory name (is WORKDIR set?)"
-    (cd -- "$1" 2>/dev/null && pwd -P) || die "no such directory: $1"
+    path="$(cd -- "$1" 2>/dev/null && pwd -P)" || die "no such directory: $1"
+    # The substitution cut a trailing newline off, and with it the right name.
+    [[ "$path" -ef "$1" ]] || die "directory name ends in a newline: $1"
+    printf '%s\n' "$path"
 }
 
-check() {  # $1 = resolved directory
-    python3 - "$CONFIG" "$1" <<'PY'
-import json, sys, os
-cfg, d = json.load(open(sys.argv[1])), sys.argv[2]
-projects = cfg.get("projects") or {}
-# Mirror Claude's upward walk: a trusted ancestor trusts the descendant.
-cur = d
-while True:
-    if (projects.get(cur) or {}).get("hasTrustDialogAccepted"):
-        print(f"trusted: {d}" + ("" if cur == d else f" (via ancestor {cur})"))
-        sys.exit(0)
-    parent = os.path.dirname(cur)
-    if parent == cur:
-        break
-    cur = parent
-print(f"NOT trusted: {d}")
-sys.exit(1)
-PY
-}
+# config_tool check <dir> | list | grant <dir>... (directories resolved)
+#
+# -I keeps python from importing modules out of the current directory, which may
+# be the very project that is not trusted yet. -X utf8: paths and file contents
+# are UTF-8 whatever the locale.
+config_tool() {
+    command -v python3 >/dev/null || { echo "claude-trust: python3 is required" >&2; exit 2; }
+    python3 -I -X utf8 - "$CONFIG" "$@" <<'PY'
+import fcntl, json, os, shutil, sys, tempfile, time
 
-[[ $# -eq 0 ]] && usage 1
-
-case "$1" in
-    -h|--help) usage 0 ;;
-    --list)
-        python3 - "$CONFIG" <<'PY'
-import json, sys
-cfg = json.load(open(sys.argv[1]))
-trusted = sorted(p for p, v in (cfg.get("projects") or {}).items()
-                 if (v or {}).get("hasTrustDialogAccepted"))
-print("\n".join(trusted) if trusted else "(none trusted)")
-PY
-        exit 0 ;;
-    --check)
-        shift
-        [[ $# -eq 1 ]] || die "--check takes exactly one directory"
-        d="$(resolve "$1")" || exit 1
-        check "$d"
-        exit $? ;;
-    --ensure)
-        shift
-        [[ $# -eq 1 ]] || die "--ensure takes exactly one directory"
-        d="$(resolve "$1")" || exit 1
-        if [[ "${RC_TRUST_WORKDIR:-}" != 1 ]]; then
-            check "$d" && exit 0
-            die "Claude Code does not trust $d, so no Remote Control server can run there. Do one of:
-  - run \`claude\` in that directory once and accept the trust dialog;
-  - read the directory's .claude/ (settings, hooks, MCP servers, skills: trust lets all of it run),
-    then set RC_TRUST_WORKDIR=1 in the instance's env file. For a new instance,
-    \`claude-rc-init --trust\` writes that line."
-        fi
-        set -- "$d" ;;  # consent given: grant below
-esac
-
-# --- grant -------------------------------------------------------------------
-# Resolve every path before touching the config, so a typo aborts the whole run
-# rather than leaving half the arguments applied.
-dirs=()
-for arg in "$@"; do
-    [[ "$arg" == -* ]] && die "unknown option: $arg (see --help)"
-    d="$(resolve "$arg")" || exit 1
-    dirs+=("$d")
-done
-
-python3 - "$CONFIG" "${dirs[@]}" <<'PY'
-import json, os, shutil, sys, tempfile
-
-config, dirs = sys.argv[1], sys.argv[2:]
-with open(config) as fh:
-    cfg = json.load(fh)
+CONFIG, mode, dirs = sys.argv[1], sys.argv[2], sys.argv[3:]
+ATTEMPTS = 5
+LOCK_WAIT_S = 30
 
 # Same defaults Claude Code uses when it creates a project entry itself.
 DEFAULTS = {
@@ -137,38 +86,180 @@ DEFAULTS = {
     "hasClaudeMdExternalIncludesWarningShown": False,
 }
 
-projects = cfg.setdefault("projects", {})
-changed = []
-for d in dirs:
-    entry = projects.get(d)
-    if entry is None:
-        entry = projects[d] = dict(DEFAULTS)
-    if entry.get("hasTrustDialogAccepted") is True:
-        print(f"already trusted: {d}")
-        continue
-    entry["hasTrustDialogAccepted"] = True
-    changed.append(d)
 
-if not changed:
-    sys.exit(0)
+def fail(message, status):
+    print(f"claude-trust: {message}", file=sys.stderr)
+    sys.exit(status)
 
-# Atomic replace: this file holds all Claude Code state (91 KB and growing when
-# this was written),
-# so a partial write would be expensive to lose. Write a sibling temp file,
-# fsync it, copy the original's mode, then rename over it.
-d = os.path.dirname(config) or "."
-fd, tmp = tempfile.mkstemp(dir=d, prefix=".claude.json.", suffix=".tmp")
+
+def identity(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def read_config():
+    """The parsed config and the identity of the file it was read from."""
+    try:
+        with open(CONFIG, encoding="utf-8") as fh:
+            seen = identity(os.fstat(fh.fileno()))
+            cfg = json.load(fh)
+    except FileNotFoundError:
+        fail(f"config not found: {CONFIG} (Claude Code creates it when `claude` "
+             "is first run as this user)", 2)
+    except OSError as err:
+        fail(f"cannot read the config {CONFIG}: {err.strerror}", 2)
+    except ValueError as err:
+        fail(f"the config {CONFIG} is not valid JSON: {err}", 2)
+    projects = cfg.get("projects") if isinstance(cfg, dict) else 0
+    if not (projects is None or isinstance(projects, dict)
+            and all(v is None or isinstance(v, dict) for v in projects.values())):
+        fail(f"the config {CONFIG} does not have the expected structure", 2)
+    if projects is None:
+        cfg["projects"] = {}
+    return cfg, seen
+
+
+def is_trusted(cfg, path):
+    return bool((cfg["projects"].get(path) or {}).get("hasTrustDialogAccepted"))
+
+
+def check(path):
+    cfg, _ = read_config()
+    # Mirror Claude's upward walk: a trusted ancestor trusts the descendant.
+    cur = path
+    while not is_trusted(cfg, cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            print(f"NOT trusted: {path}")
+            return 1
+        cur = parent
+    print(f"trusted: {path}" + ("" if cur == path else f" (via ancestor {cur})"))
+    return 0
+
+
+def show_list():
+    cfg, _ = read_config()
+    print("\n".join(sorted(p for p in cfg["projects"] if is_trusted(cfg, p)))
+          or "(none trusted)")
+    return 0
+
+
+def lock(real):
+    """Serialise our own runs: several bridges start at once after a boot.
+
+    A side file, because the config itself is replaced and a lock on it would be
+    lost. It stays behind: deleting it would let two runs lock different files.
+    Released when the process ends.
+    """
+    fd = os.open(real + ".claude-trust.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                fail(f"another claude-trust has held {real}.claude-trust.lock for "
+                     f"{LOCK_WAIT_S} s; nothing was changed", 1)
+            time.sleep(0.05)
+
+
+def replace_if_unchanged(real, cfg, seen):
+    """Atomic replace, unless the file is no longer the one that was read.
+
+    This file holds all of Claude Code's state, so a partial write would be
+    expensive. ASCII only: JavaScript can write half a surrogate pair, which
+    UTF-8 cannot hold.
+    """
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=".claude.json.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2, ensure_ascii=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        shutil.copymode(real, tmp)
+        if identity(os.stat(real)) != seen:
+            os.unlink(tmp)
+            return False
+        os.replace(tmp, real)
+        return True
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def grant(paths):
+    read_config()  # a config that cannot be used is reported before anything is locked
+    # The file behind a symlink, or the replace would put a copy in place of the link.
+    real = os.path.realpath(CONFIG)
+    lock(real)
+    changed = set()
+    # Claude Code writes this file as well and knows nothing of our lock. So the
+    # file is compared right before the replace and read again after it, and the
+    # whole cycle is repeated if somebody else was there.
+    for _ in range(ATTEMPTS):
+        cfg, seen = read_config()
+        missing = [p for p in paths if not is_trusted(cfg, p)]
+        if not missing:
+            for p in paths:
+                print(f"trusted: {p}" if p in changed else f"already trusted: {p}")
+            return 0
+        for p in missing:
+            entry = cfg["projects"].get(p) or dict(DEFAULTS)
+            cfg["projects"][p] = {**entry, "hasTrustDialogAccepted": True}
+        changed.update(missing)
+        replace_if_unchanged(real, cfg, seen)
+    cfg, _ = read_config()
+    if all(is_trusted(cfg, p) for p in paths):
+        for p in paths:
+            print(f"trusted: {p}")
+        return 0
+    fail(f"{CONFIG} keeps changing (is Claude Code writing it?); not trusted: "
+         + ", ".join(p for p in paths if not is_trusted(cfg, p)), 1)
+
+
 try:
-    with os.fdopen(fd, "w") as fh:
-        json.dump(cfg, fh, indent=2, ensure_ascii=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    shutil.copymode(config, tmp)
-    os.replace(tmp, config)
-except BaseException:
-    os.unlink(tmp)
-    raise
-
-for d in changed:
-    print(f"trusted: {d}")
+    if mode == "grant":
+        sys.exit(grant(dirs))
+    sys.exit(check(dirs[0]) if mode == "check" else show_list())
+except OSError as err:
+    fail(f"cannot update the config {CONFIG}: {err}", 2)
 PY
+}
+
+[[ $# -eq 0 ]] && usage 1
+
+case "$1" in
+    -h|--help) usage 0 ;;
+    --list) config_tool list; exit ;;
+    --check)
+        shift
+        [[ $# -eq 1 ]] || die "--check takes exactly one directory"
+        d="$(resolve "$1")" || exit 1
+        config_tool check "$d"
+        exit ;;
+    --ensure)
+        shift
+        [[ $# -eq 1 ]] || die "--ensure takes exactly one directory"
+        d="$(resolve "$1")" || exit 1
+        # Also with consent: trust through a parent is enough, nothing to write.
+        rc=0; config_tool check "$d" || rc=$?
+        (( rc == 1 )) || exit "$rc"
+        [[ "${RC_TRUST_WORKDIR:-}" == 1 ]] \
+            || die "Claude Code does not trust $d, so no Remote Control server can run there. Do one of:
+  - run \`claude\` in that directory once and accept the trust dialog;
+  - read the directory's .claude/ (settings, hooks, MCP servers, skills: trust lets all of it run),
+    then set RC_TRUST_WORKDIR=1 in the instance's env file. For a new instance,
+    \`claude-rc-init --trust\` writes that line."
+        set -- "$d" ;;  # consent given: grant below
+esac
+
+# --- grant -------------------------------------------------------------------
+# Resolve every path before touching the config, so a typo aborts the whole run
+# rather than leaving half the arguments applied.
+dirs=()
+for arg in "$@"; do
+    [[ "$arg" == -* ]] && die "unknown option: $arg (see --help)"
+    d="$(resolve "$arg")" || exit 1
+    dirs+=("$d")
+done
+config_tool grant "${dirs[@]}"
