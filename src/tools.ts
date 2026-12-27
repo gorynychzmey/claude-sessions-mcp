@@ -247,7 +247,7 @@ function explainRefusedPost(sessionId: string, error: unknown): unknown {
   if (error.status === 409 && error.type === "session_not_active") {
     return new Error(
       `Session ${sessionId} is archived; the message was not delivered. unarchive_session makes it ` +
-      "active again, but its worker only starts once a client opens it.",
+      "active again, and send_message then wakes it.",
       { cause: error },
     );
   }
@@ -290,7 +290,18 @@ export async function sendMessage(
   // A message alone never gets a detached session a worker (measured: 11 min
   // of nothing), so wake it the way the bridge wakes its own anchor.
   if (!detached(session) || !session.environment_id) return { delivered: true, reattached: false };
-  await deps.api.reconnectSession(session.environment_id, args.session_id);
+  try {
+    await deps.api.reconnectSession(session.environment_id, args.session_id);
+  } catch (error) {
+    // An error here would read as "not sent", and the sender would send it twice.
+    return {
+      delivered: true,
+      reattached: false,
+      note: `The message was accepted, but session ${args.session_id} has no worker and could not be woken ` +
+        `(${error instanceof Error ? error.message : String(error)}). It reads the message once it runs again; ` +
+        "do not send it twice.",
+    };
+  }
   return { delivered: true, reattached: true };
 }
 
@@ -325,8 +336,8 @@ export async function sessionStatus(deps: ToolDeps, args: { session_id: string }
     worker, turn: statusBucket, can_receive: !archived,
   };
   if (archived) {
-    status.note = "Archived, so it accepts no messages. unarchive_session makes it active again, " +
-      "but does not restart its worker.";
+    status.note = "Archived, so it accepts no messages. unarchive_session makes it active again " +
+      "and send_message then wakes it.";
   } else if (!worker) {
     status.note = session.environment_id
       ? "It has no worker right now; send_message wakes it."
@@ -614,8 +625,7 @@ export async function unarchiveSession(
   if ((session.tags ?? []).includes(SERVER_TAG)) await deps.registry.add(session.id);
   return {
     session: toSummary(session),
-    note: "The session is active again, but this does not restart the worker: " +
-      "messages sent now are stored and not executed until a client opens the session.",
+    note: "The session is active again, but has no worker yet: send_message wakes it.",
   };
 }
 

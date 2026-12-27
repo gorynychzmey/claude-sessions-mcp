@@ -72,6 +72,15 @@ describe("send_message", () => {
     expect(reconnectSession).toHaveBeenCalledWith("env-1", "s-1");
   });
 
+  it("does not call an accepted message undelivered when the session cannot be woken", async () => {
+    const { toolDeps } = deps([session("s-1")], { reconnectFails: ["s-1"] });
+    expect(await sendMessage(toolDeps, { session_id: "s-1", text: "ping" })).toEqual({
+      delivered: true, reattached: false,
+      note: "The message was accepted, but session s-1 has no worker and could not be woken " +
+        "(reconnect s-1 failed (400)). It reads the message once it runs again; do not send it twice.",
+    });
+  });
+
   it("says a session archived since the post may never read it, and leaves it alone", async () => {
     const { toolDeps, reconnectSession } = deps([session("s-1", { status: "archived" })]);
     expect(await sendMessage(toolDeps, { session_id: "s-1", text: "ping" })).toEqual({
@@ -98,7 +107,7 @@ describe("send_message", () => {
   it.each([
     ["is archived", 409, "session_not_active",
       "Session s-1 is archived; the message was not delivered. unarchive_session makes it " +
-      "active again, but its worker only starts once a client opens it."],
+      "active again, and send_message then wakes it."],
     ["does not exist", 404, "not_found_error",
       "Session s-1 does not exist or was deleted; the message was not delivered."],
   ])("says plainly that a session %s", async (_name, status, type, message) => {

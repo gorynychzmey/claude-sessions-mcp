@@ -133,7 +133,7 @@ export function buildServer(deps: ToolDeps): McpServer {
   }, async (args) => asJson(await archiveSession(deps, args)));
 
   server.registerTool("unarchive_session", {
-    description: "Return an archived session to active. This does NOT restart its worker — a client has to open the session for it to run again.",
+    description: "Return an archived session to active. It has no worker until send_message or a client wakes it.",
     inputSchema: { session_id: z.string() },
   }, async (args) => asJson(await unarchiveSession(deps, args)));
 

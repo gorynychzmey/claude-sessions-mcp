@@ -61,7 +61,7 @@ anthropic-version: 2023-06-01
 | `GET /v1/code/sessions?limit=N` | Returns `{data:[...], next_cursor, resume_token}`. **Query filters are ignored** — a request naming a non-existent `environment_id` still returns a full page. Filter client-side. Archived sessions are included. |
 | `GET /v1/code/sessions/{id}` | Returns the session wrapped as `{response_shape: {...}}`, unlike the other calls' `{session: ...}`. |
 | `POST /v1/code/sessions/{id}/archive` | `status: active → archived`, `status_bucket → completed`, the worker stops and the bridge slot is freed. History is kept. |
-| `POST /v1/code/sessions/{id}/unarchive` | Returns `status: active`, but **the worker is not restarted**: `connection_status: disconnected`. A message posted afterwards is accepted by the API and never executed. Waking a session appears to require a client attaching over the bridge. |
+| `POST /v1/code/sessions/{id}/unarchive` | Returns `status: active`, but **the worker is not restarted**: `connection_status: disconnected`. A message posted afterwards is accepted by the API but not executed until the session gets a worker: from a client, or from the reconnect call that `send_message` makes. |
 | `DELETE /v1/code/sessions/{id}` | Removes the session; its worker exits. |
 | `POST /v1/code/sessions/{id}/bridge` | Issues worker credentials (a worker JWT, the API base URL, a worker epoch). Not a "please run this session" call — it starts nothing. Unused by this server. |
 
@@ -143,7 +143,7 @@ it to read than rendered tables.
 | `read_session` | `session_id`, `limit?`, `cursor?`, `verbose?` | Condensed events: user and assistant turns plus status changes. `control_request` and `env_manager_log` only under `verbose`. Returns the API's `resume_cursor` for continuation |
 | `wait_for_idle` | `session_id`, `timeout_s` | Opens the event stream and waits for the turn's `result`, then returns its text along with `stop_reason`, `permission_denials` and cost. See below |
 | `archive_session` | `session_id` | Stops the session, keeping its history |
-| `unarchive_session` | `session_id` | Returns it to active. **The tool description states plainly that this does not restart the worker**, so a calling agent does not conclude it has woken a colleague |
+| `unarchive_session` | `session_id` | Returns it to active. **The tool description states plainly that this alone does not start a worker**, so a calling agent does not conclude it has woken a colleague |
 | `delete_session` | `session_id` | Deletes the session and its worker |
 
 ### Waiting is streamed, subscribing is not
@@ -229,9 +229,9 @@ Vitest.
 
 ## Open questions
 
-- Waking an archived session without a client attaching — unsolved. If a REST
-  path for it turns up, `unarchive_session` gets honest behaviour and its caveat
-  disappears.
+- ~~Waking an archived session without a client attaching.~~ Solved: after
+  `unarchive`, the reconnect that `send_message` does gives it a worker of its
+  running bridge again (measured 2026-12-27: it answered 9 s after the message).
 - macOS support in `discovery`.
 - Whether a background subscription ever earns its keep — pushing "your
   colleague finished" without anyone waiting on the call. It needs a registry

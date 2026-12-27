@@ -32,7 +32,7 @@ describe("lifecycle tools", () => {
     const { toolDeps } = deps();
     const result = await unarchiveSession(toolDeps, { session_id: "s-1" });
     expect(result.session.status).toBe("active");
-    expect(result.note).toMatch(/does not restart the worker/i);
+    expect(result.note).toMatch(/no worker yet: send_message wakes it/i);
   });
 
   it("puts an unarchived session of its own back into the spawn registry", async () => {

@@ -40,8 +40,8 @@ describe("session_status", () => {
     expect(await status(raw({ status: "archived", status_bucket: "completed" }))).toEqual({
       session_id: "s-1", title: "demo", state: "archived", worker: false, turn: "completed",
       can_receive: false,
-      note: "Archived, so it accepts no messages. unarchive_session makes it active again, " +
-        "but does not restart its worker.",
+      note: "Archived, so it accepts no messages. unarchive_session makes it active again " +
+        "and send_message then wakes it.",
     });
   });
 
