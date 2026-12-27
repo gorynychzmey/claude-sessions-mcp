@@ -98,6 +98,50 @@ check 'tail -1 "$HOME/.local/bin/rc-heartbeat-guard" | grep -qx "# older"' "olde
 install_bridge
 check '[[ $(backups) == 0 ]] && scripts_match "$HOME"' "update of an own older version keeps no copy"
 
+# ...also after a run that broke off half-way: what it had put in place is ours,
+#     and so is what it had not come to yet. Three versions, or the files of the
+#     broken run would count as unchanged.
+version() {  # $1 = name; the bridge directory with that version of every file
+    local f; cp -r "$here" "$tmp/$1"
+    for f in claude-rc-init claude-trust rc-anchor-archive rc-heartbeat-guard claude-rc@.service skills/new-project/SKILL.md; do
+        echo "# $1" >> "$tmp/$1/$f"
+    done
+}
+version first; version second
+broken_run() {  # a directory where a script belongs stops the installer there
+    mv "$HOME/.local/bin/rc-anchor-archive" "$tmp/aside" 2>/dev/null; mkdir -p "$HOME/.local/bin/rc-anchor-archive"
+    src="$tmp/second" install_bridge; broken=$rc
+    rm -d "$HOME/.local/bin/rc-anchor-archive"; mv "$tmp/aside" "$HOME/.local/bin/rc-anchor-archive" 2>/dev/null
+}
+new_home; broken_run
+check '[[ $broken != 0 ]] && grep -qx "# second" "$HOME/.local/bin/claude-trust" && [[ ! -e "$(unit_of "$HOME")" ]]' "a run that breaks off half-way"
+install_bridge
+check '[[ $rc == 0 && $(backups) == 0 ]] && scripts_match "$HOME"' "...on a first installation: the next one keeps no copy"
+new_home; src="$tmp/first" install_bridge; broken_run; install_bridge
+check '[[ $broken != 0 && $rc == 0 && $(backups) == 0 ]] && scripts_match "$HOME"' "...on an update: neither"
+new_home; install_bridge; cp "$HOME/.local/state/claude-rc/installed.sha256" "$tmp/manifest"
+new_home; src="$tmp/first" install_bridge; broken_run; install_bridge
+check 'cmp -s "$tmp/manifest" "$HOME/.local/state/claude-rc/installed.sha256"' "...and only the last version is remembered"
+new_home; broken_run; echo "edit" >> "$HOME/.local/bin/claude-trust"; echo "theirs" > "$HOME/.local/bin/rc-heartbeat-guard"; install_bridge
+check '[[ $rc == 0 && $(backups) == 2 && "$(cat "$HOME"/.local/bin/rc-heartbeat-guard.bak-*)" == theirs ]] && grep -qx edit "$HOME"/.local/bin/claude-trust.bak-*' \
+  "...while an edited and a foreign file are still copied"
+new_home; src="$tmp/second" install_bridge; rm "$HOME/.local/state/claude-rc/installed.sha256"; broken_run; install_bridge
+check '[[ $rc == 0 && -z "$(find "$HOME" -name "claude-trust.bak-*")" ]]' "...and a file that it found in place already is ours too"
+
+# Killed right before or right after a file is put in place.
+real_mv="$(readlink "$tmp/bin/mv")"
+for moment in before after; do
+    new_home; src="$tmp/first" install_bridge; echo "theirs" > "$HOME/.local/bin/rc-heartbeat-guard"
+    { printf '#!/bin/bash\n'
+      printf '[[ "${!#}" == */claude-trust && %s == before ]] && { kill -KILL $PPID; exit; }\n' $moment
+      printf '"%s" "$@"\n[[ "${!#}" == */claude-trust ]] && kill -KILL $PPID\nexit 0\n' "$real_mv"; } > "$tmp/mv"
+    chmod +x "$tmp/mv"; ln -sfn "$tmp/mv" "$tmp/bin/mv"
+    src="$tmp/second" install_bridge; broken=$rc
+    ln -sfn "$real_mv" "$tmp/bin/mv"; install_bridge
+    check '[[ $broken == 137 && $rc == 0 && $(backups) == 1 && "$(cat "$HOME"/.local/bin/rc-heartbeat-guard.bak-*)" == theirs ]] && scripts_match "$HOME"' \
+      "killed $moment the rename: only the foreign file is copied"
+done
+
 # 11. For another home: everything goes there, systemctl stays out of it.
 new_home; other="$(mktemp -d "$tmp/other.XXXXXX")"
 install_bridge --dest-home "$other" --env-dir "$other/conf"

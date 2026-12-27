@@ -104,10 +104,33 @@ written_by_us() {  # $1 = path relative to the home
     [[ ! -L "$home/$1" && -f "$manifest" ]] && grep -qxF "$(sum_of "$home/$1")  $1" "$manifest"
 }
 
+# Rename, never write in place: the running rc-heartbeat-guard is read by its
+# bash as it goes and must keep its old file, and a symlink here must be
+# replaced rather than followed into somebody's checkout.
+replace() {  # $1 = new content, $2 = destination, $3 = mode
+    local tmp
+    mkdir -p "$(dirname "$2")"
+    tmp="$(mktemp "$(dirname "$2")/.claude-rc-install.XXXXXX")"
+    if ! { cat "$1" > "$tmp" && chmod "$3" "$tmp" && mv -fT "$tmp" "$2"; }; then
+        rm -f "$tmp"; die "cannot write $2"
+    fi
+}
+
+# Add a line to the manifest before the file itself is put in place, so that a
+# run that breaks off at any point leaves no file of ours that the next one takes
+# for foreign. The lines of the versions before stay until this run is through.
+remember() {  # $1 = checksum and path
+    [[ -f "$manifest" ]] && grep -qxF "$1" "$manifest" && return
+    { [[ ! -f "$manifest" ]] || cat "$manifest"; echo "$1"; } > "$work/remembered"
+    replace "$work/remembered" "$manifest" 644
+}
+
 put() {  # $1 = new content, $2 = destination, $3 = mode
-    local new="$1" dest="$2" mode="$3" rel="${2#"$home"/}" base copy n=0 tmp
+    local new="$1" dest="$2" mode="$3" rel="${2#"$home"/}" base copy n=0 line
     [[ -d "$dest" ]] && die "$dest is a directory"
-    echo "$(sum_of "$new")  $rel" >> "$work/manifest"
+    line="$(sum_of "$new")  $rel"
+    echo "$line" >> "$work/manifest"
+    (( dry )) || remember "$line"
     if [[ -f "$dest" && ! -L "$dest" ]] && cmp -s "$new" "$dest" && [[ "$(stat -c %a "$dest")" == "$mode" ]]; then
         echo "unchanged: $dest"
         return
@@ -119,21 +142,14 @@ put() {  # $1 = new content, $2 = destination, $3 = mode
         else cp -pL "$dest" "$copy"; echo "not written by this installer, copy kept: $copy"; fi
     fi
     if (( dry )); then echo "would install: $dest"; return; fi
-    # Rename, never write in place: the running rc-heartbeat-guard is read by its
-    # bash as it goes and must keep its old file, and a symlink here must be
-    # replaced rather than followed into somebody's checkout.
-    mkdir -p "$(dirname "$dest")"
-    tmp="$(mktemp "$(dirname "$dest")/.claude-rc-install.XXXXXX")"
-    if ! { cat "$new" > "$tmp" && chmod "$mode" "$tmp" && mv -fT "$tmp" "$dest"; }; then
-        rm -f "$tmp"; die "cannot write $dest"
-    fi
+    replace "$new" "$dest" "$mode"
     echo "installed: $dest"
 }
 
 for script in "${SCRIPTS[@]}"; do put "$src/$script" "$bin_dir/$script" 755; done
 put "$src/$SKILL" "$home/.claude/$SKILL" 644
 put "$work/$UNIT" "$unit_file" 644
-(( dry )) || { mkdir -p "$(dirname "$manifest")"; cat "$work/manifest" > "$manifest"; }
+(( dry )) || replace "$work/manifest" "$manifest" 644
 
 # --- what the owner should know ----------------------------------------------
 echo "env files: $unit_dir/rc-<name>.env (%h is $home)"
