@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { ApiError } from "../src/api.js";
 import { reattachSessions, sendMessage } from "../src/tools.js";
 import type { ToolDeps } from "../src/tools.js";
 
@@ -24,7 +25,7 @@ function deps(sessions: ReturnType<typeof session>[], opts: { reconnectFails?: s
     discovery: {}, maxSpawned: 6,
     discover: async () => [bridge],
   } as unknown as ToolDeps;
-  return { toolDeps, reconnectSession, postUserMessage };
+  return { toolDeps, reconnectSession, postUserMessage, getSession };
 }
 
 describe("reattach", () => {
@@ -71,10 +72,55 @@ describe("send_message", () => {
     expect(reconnectSession).toHaveBeenCalledWith("env-1", "s-1");
   });
 
-  it("does not try to wake an archived session", async () => {
+  it("says a session archived since the post may never read it, and leaves it alone", async () => {
     const { toolDeps, reconnectSession } = deps([session("s-1", { status: "archived" })]);
-    expect(await sendMessage(toolDeps, { session_id: "s-1", text: "ping" }))
-      .toEqual({ delivered: true, reattached: false });
+    expect(await sendMessage(toolDeps, { session_id: "s-1", text: "ping" })).toEqual({
+      delivered: true, reattached: false,
+      note: "Session s-1 was archived after the message was accepted and may never read it.",
+    });
     expect(reconnectSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["is gone", new ApiError("GET /s-1 failed (404): {}", 404, null, "not_found_error")],
+    ["cannot be reached", new Error("fetch failed")],
+  ])("still reports the message as accepted when the look afterwards %s", async (_name, failure) => {
+    const { toolDeps, getSession, reconnectSession } = deps([session("s-1")]);
+    getSession.mockRejectedValueOnce(failure);
+    expect(await sendMessage(toolDeps, { session_id: "s-1", text: "ping" })).toEqual({
+      delivered: true, reattached: false,
+      note: "The message was accepted, but session s-1 could not be checked afterwards. " +
+        "session_status tells whether it can still be reached.",
+    });
+    expect(reconnectSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["is archived", 409, "session_not_active",
+      "Session s-1 is archived; the message was not delivered. unarchive_session makes it " +
+      "active again, but its worker only starts once a client opens it."],
+    ["does not exist", 404, "not_found_error",
+      "Session s-1 does not exist or was deleted; the message was not delivered."],
+  ])("says plainly that a session %s", async (_name, status, type, message) => {
+    const { toolDeps, postUserMessage, getSession } = deps([session("s-1")]);
+    const refusal = new ApiError(`POST /s-1/events failed (${status}): {}`, status, "req_1", type);
+    postUserMessage.mockRejectedValueOnce(refusal);
+
+    const failure = await sendMessage(toolDeps, { session_id: "s-1", text: "ping" })
+      .catch((e: unknown) => e as Error);
+
+    expect((failure as Error).message).toBe(message);
+    expect((failure as Error).cause).toBe(refusal);
+    expect(getSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a 409 of another type", new ApiError("POST /s-1/events failed (409): {}", 409, null, "conflict")],
+    ["a 500", new ApiError("POST /s-1/events failed (500): {}", 500, null, "api_error")],
+    ["a network error", new Error("fetch failed")],
+  ])("passes %s through as it is", async (_name, refusal) => {
+    const { toolDeps, postUserMessage } = deps([session("s-1")]);
+    postUserMessage.mockRejectedValueOnce(refusal);
+    await expect(sendMessage(toolDeps, { session_id: "s-1", text: "ping" })).rejects.toBe(refusal);
   });
 });

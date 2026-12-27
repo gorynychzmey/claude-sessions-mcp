@@ -238,17 +238,101 @@ function detached(s: { status?: string; connection_status?: string }): boolean {
   return s.status !== "archived" && s.connection_status !== "connected";
 }
 
+/**
+ * What a refused message post means to the sender. Only the post goes through
+ * here: once it was accepted, no later error may claim "not delivered".
+ */
+function explainRefusedPost(sessionId: string, error: unknown): unknown {
+  if (!(error instanceof ApiError)) return error;
+  if (error.status === 409 && error.type === "session_not_active") {
+    return new Error(
+      `Session ${sessionId} is archived; the message was not delivered. unarchive_session makes it ` +
+      "active again, but its worker only starts once a client opens it.",
+      { cause: error },
+    );
+  }
+  if (error.status === 404) {
+    return new Error(
+      `Session ${sessionId} does not exist or was deleted; the message was not delivered.`,
+      { cause: error },
+    );
+  }
+  return error;
+}
+
 export async function sendMessage(
   deps: ToolDeps,
   args: { session_id: string; text: string },
-): Promise<{ delivered: true; reattached: boolean }> {
-  await deps.api.postUserMessage(args.session_id, args.text);
+): Promise<{ delivered: true; reattached: boolean; note?: string }> {
+  try {
+    await deps.api.postUserMessage(args.session_id, args.text);
+  } catch (error) {
+    throw explainRefusedPost(args.session_id, error);
+  }
+  let session;
+  try {
+    session = await deps.api.getSession(args.session_id);
+  } catch {
+    return {
+      delivered: true,
+      reattached: false,
+      note: `The message was accepted, but session ${args.session_id} could not be checked afterwards. ` +
+        "session_status tells whether it can still be reached.",
+    };
+  }
+  if (session.status === "archived") {
+    return {
+      delivered: true,
+      reattached: false,
+      note: `Session ${args.session_id} was archived after the message was accepted and may never read it.`,
+    };
+  }
   // A message alone never gets a detached session a worker (measured: 11 min
   // of nothing), so wake it the way the bridge wakes its own anchor.
-  const session = await deps.api.getSession(args.session_id);
   if (!detached(session) || !session.environment_id) return { delivered: true, reattached: false };
   await deps.api.reconnectSession(session.environment_id, args.session_id);
   return { delivered: true, reattached: true };
+}
+
+export interface SessionStatus {
+  session_id: string;
+  title: string;
+  state: "active" | "archived" | "deleted";
+  worker: boolean;
+  /** The session's status bucket as the API gives it; empty when there is none. */
+  turn: string;
+  can_receive: boolean;
+  note?: string;
+}
+
+/** Whether a session can be reached, from one lookup. */
+export async function sessionStatus(deps: ToolDeps, args: { session_id: string }): Promise<SessionStatus> {
+  let session;
+  try {
+    session = await deps.api.getSession(args.session_id);
+  } catch (error) {
+    if (!(error instanceof ApiError && error.status === 404)) throw error;
+    return {
+      session_id: args.session_id, title: "", state: "deleted", worker: false, turn: "", can_receive: false,
+      note: "No such session: it was deleted, or the id never existed; the two look the same.",
+    };
+  }
+  const { title, statusBucket } = toSummary(session);
+  const archived = session.status === "archived";
+  const worker = !archived && !detached(session);
+  const status: SessionStatus = {
+    session_id: args.session_id, title, state: archived ? "archived" : "active",
+    worker, turn: statusBucket, can_receive: !archived,
+  };
+  if (archived) {
+    status.note = "Archived, so it accepts no messages. unarchive_session makes it active again, " +
+      "but does not restart its worker.";
+  } else if (!worker) {
+    status.note = session.environment_id
+      ? "It has no worker right now; send_message wakes it."
+      : "It has no worker right now, and no bridge to ask for one.";
+  }
+  return status;
 }
 
 /**

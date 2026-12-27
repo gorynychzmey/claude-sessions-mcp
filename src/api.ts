@@ -5,7 +5,13 @@ import { parseSse } from "./stream.js";
 export const DEFAULT_BASE_URL = "https://api.anthropic.com";
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly requestId: string | null) {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly requestId: string | null,
+    /** `error.type` of the response body, such as `session_not_active`. */
+    readonly type: string | null = null,
+  ) {
     super(message);
     this.name = "ApiError";
   }
@@ -49,6 +55,16 @@ export interface SessionsApiOptions {
 }
 
 const RETRIABLE = (status: number) => status === 429 || status >= 500;
+
+/** `error.type` of an error response; null for a body that does not carry one. */
+function errorType(body: string): string | null {
+  try {
+    const type = (JSON.parse(body) as { error?: { type?: unknown } } | null)?.error?.type;
+    return typeof type === "string" ? type : null;
+  } catch {
+    return null;
+  }
+}
 
 export class SessionsApi {
   private readonly token: TokenReader;
@@ -114,7 +130,7 @@ export class SessionsApi {
       }
       throw new ApiError(
         `${init.method ?? "GET"} ${path} failed (${response.status}): ${body.slice(0, 300)}`,
-        response.status, requestId,
+        response.status, requestId, errorType(body),
       );
     }
   }

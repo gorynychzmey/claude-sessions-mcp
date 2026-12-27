@@ -162,6 +162,19 @@ describe("SessionsApi", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
+  it("carries the error type of the body, or null when there is none to read", async () => {
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(json({ type: "error", error: { type: "session_not_active", message: "x".repeat(400) } }, 409))
+      .mockResolvedValueOnce(new Response("<html>conflict</html>", { status: 409 }));
+    const api = new SessionsApi({ token, fetchImpl: fetchImpl as unknown as typeof fetch });
+
+    const typed = await api.postUserMessage("s-1", "hi").catch((e: unknown) => e as ApiError);
+    const untyped = await api.postUserMessage("s-1", "hi").catch((e: unknown) => e as ApiError);
+
+    expect((typed as ApiError).type).toBe("session_not_active");
+    expect((untyped as ApiError).type).toBeNull();
+  });
+
   it("archives, unarchives and deletes by path", async () => {
     const fetchImpl = vi.fn(async () => json({ session }));
     const api = new SessionsApi({ token, fetchImpl: fetchImpl as unknown as typeof fetch });

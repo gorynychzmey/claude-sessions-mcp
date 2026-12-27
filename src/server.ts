@@ -11,7 +11,7 @@ import { fileRegistry } from "./registry.js";
 import { DEFAULT_TASK_LABELS, type TaskLabels } from "./run.js";
 import {
   ALLOWED_PERMISSION_MODES, archiveSession, deleteSession, listInstances, listSessions,
-  readSession, sendMessage, setModel, spawnSession, unarchiveSession, waitForIdle, type ToolDeps,
+  readSession, sendMessage, sessionStatus, setModel, spawnSession, unarchiveSession, waitForIdle, type ToolDeps,
 } from "./tools.js";
 
 export interface ServerConfig {
@@ -87,9 +87,21 @@ export function buildServer(deps: ToolDeps): McpServer {
   }, async (args) => asJson(await spawnSession(deps, args)));
 
   server.registerTool("send_message", {
-    description: "Send a message to a live session, as if typed by its user.",
+    description:
+      "Send a message to a live session, as if typed by its user. `delivered` means accepted by the " +
+      "server, not read: the session may be archived before its next turn. An archived or a deleted " +
+      "(or unknown) session is an error that says the message was not delivered; session_status tells " +
+      "beforehand whether a session can be reached.",
     inputSchema: { session_id: z.string(), text: z.string() },
   }, async (args) => asJson(await sendMessage(deps, args)));
+
+  server.registerTool("session_status", {
+    description:
+      "Whether one session can be reached, without sending anything: its state (`active`, `archived` " +
+      "or `deleted`, which an id that never existed also reports), whether it has a worker, where " +
+      "its turn stands, and `can_receive`.",
+    inputSchema: { session_id: z.string() },
+  }, async (args) => asJson(await sessionStatus(deps, args)));
 
   server.registerTool("set_model", {
     description: "Switch the model of a live session; takes effect from its next turn and starts none. Only when the user asked for it. The next turn re-reads the whole conversation without the prompt cache.",

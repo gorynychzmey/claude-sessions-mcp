@@ -70,6 +70,19 @@ describe("the HTTP endpoint", () => {
     }
   });
 
+  it("offers session_status and says what `delivered` does not promise", async () => {
+    const { url } = await startServer();
+    const { text } = await rpc(url, toolsList(2));
+    // The answer comes as one server-sent event; the JSON is its data line.
+    const data = text.split("\n").find((line) => line.startsWith("data: "))?.slice(6) ?? text;
+    const body = JSON.parse(data) as { result: { tools: { name: string; description: string }[] } };
+    const described = new Map(body.result.tools.map((t) => [t.name, t.description]));
+
+    expect(described.get("session_status")).toMatch(/archived.*deleted/s);
+    expect(described.get("send_message")).toMatch(/accepted by the server, not read/);
+    expect(described.get("send_message")).toMatch(/archived.*deleted.*session_status/s);
+  });
+
   it("refuses a request carrying a foreign Host header", async () => {
     const { host } = await startServer();
     // fetch() will not let the Host header be set, so this one goes out raw.

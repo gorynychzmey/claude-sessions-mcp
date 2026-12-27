@@ -113,6 +113,18 @@ It prints a JSON report (`reattached`, `failed`) and exits non-zero only when
 the bridge never appeared. `send_message` does the same for the one session it
 writes to, when that session has no worker (`reattached: true` in its result).
 
+### Checking whether a session can be reached
+
+`session_status` looks one session up and sends nothing. It reports `state`
+(`active`, `archived` or `deleted`; an id that never existed looks deleted),
+`worker`, `turn` (the session's status bucket as the API gives it) and
+`can_receive`, which is true for every active session: `send_message` wakes one
+that has no worker.
+
+`send_message` to an archived or deleted session fails and says that the message
+was not delivered. `delivered: true` means the server accepted the message, not
+that the session read it: it may be archived before its next turn.
+
 ### Switching a session's model
 
 `set_model` changes the model of a live session, effective from its next turn.
