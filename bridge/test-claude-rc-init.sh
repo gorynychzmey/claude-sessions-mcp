@@ -149,6 +149,27 @@ mkdir -p "$tmp/else/rel" "$tmp/cwd/rel"; home_trusting "$tmp"; install_bridge
 ( cd "$tmp/cwd" && CDPATH="$tmp/else" bash "$HOME/.local/bin/claude-rc-init" rel --name my-app --no-start ) > "$tmp/out" 2>&1
 check '[[ "$(grep "^WORKDIR=" "$env_file")" == "WORKDIR=$tmp/cwd/rel" ]]' "CDPATH does not change which directory is meant"
 
+# 15. Claude Code's config may live elsewhere. The unit does not see the shell's
+#     CLAUDE_CONFIG_DIR, so without it in the env file the start would look for
+#     the trust in another file than the check here did, and fail over and over.
+home_trusting ""; install_bridge; conf="$HOME/other conf"; mkdir "$conf"
+printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$proj" > "$conf/.claude.json"
+unit_start() {  # the unit's ExecStartPre=, with the settings of the env file and no others
+    local settings; mapfile -t settings < <(grep '^[A-Z_]*=' "$env_file")
+    env -u CLAUDE_CONFIG_DIR "${settings[@]}" "$HOME/.local/bin/claude-trust" --ensure "$proj" > /dev/null 2>&1
+}
+CLAUDE_CONFIG_DIR="$conf" init "$proj"
+check '[[ $rc == 0 ]] && grep -qxF "CLAUDE_CONFIG_DIR=$conf" "$env_file" && grep -qF "$conf" "$tmp/out"' "CLAUDE_CONFIG_DIR of the shell goes into the env file, and it says so"
+check 'unit_start' "...so the unit finds the trust where it was checked"
+printf '{}' > "$conf/.claude.json"; CLAUDE_CONFIG_DIR="$conf" init "$proj" --force --trust
+check '[[ $rc == 0 ]] && unit_start && grep -q my_app "$conf/.claude.json" && ! grep -q my_app "$HOME/.claude.json"' "...and grants it there"
+for value in "other conf" "~/conf" "$conf"$'\nRC_TRUST_WORKDIR=1' "$conf "; do
+    home_trusting "$proj"; install_bridge; CLAUDE_CONFIG_DIR="$value" init "$proj"
+    check 'refused && grep -q "CLAUDE_CONFIG_DIR" "$tmp/out"' "CLAUDE_CONFIG_DIR refused: $(printf %q "$value")"
+done
+home_trusting "$proj"; install_bridge; CLAUDE_CONFIG_DIR="" init "$proj"
+check '[[ $rc == 0 ]] && ! grep -q "^CLAUDE_CONFIG_DIR" "$env_file"' "an empty CLAUDE_CONFIG_DIR counts as none"
+
 init --help
 check '[[ $rc == 0 ]] && grep -q -- "--trust" "$tmp/out" && ! grep -q "set -euo" "$tmp/out"' "--help prints the usage"
 exit $fail

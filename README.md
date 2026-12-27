@@ -285,6 +285,7 @@ To write the settings of an instance anew, use `--force`. The old file is kept a
 | `RC_SPAWN` | `same-dir` | `same-dir` or `worktree` (needs a git repository). |
 | `RC_CAPACITY` | `8` | Sessions at a time, scheduled task runs included. |
 | `RC_TRUST_WORKDIR` | `0` | `1` lets the unit mark `WORKDIR` as trusted, see below. |
+| `CLAUDE_CONFIG_DIR` | unset | Where Claude Code keeps its config and login, absolute. `claude-rc-init` writes it if it is set in your shell, which the unit does not see. |
 | `RC_SILENCE_LIMIT` | `300` | Seconds of silence, with a session attached, after which the server counts as wedged. |
 | `RC_OUTAGE_LIMIT` | `600` | Seconds offline after which the server is restarted. Keep it below 720. |
 | `RC_KEYFRAME_EVERY` | `3600` | Seconds between full banners in the journal. |

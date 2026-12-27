@@ -18,7 +18,9 @@
 # (~/.config/claude-rc unless install.sh was given another one), then enables and
 # starts claude-rc@<name>.service. A directory Claude Code does not trust yet is
 # refused without --trust; with it, RC_TRUST_WORKDIR=1 goes into the env file and
-# the unit's ExecStartPre grants the trust.
+# the unit's ExecStartPre grants the trust. CLAUDE_CONFIG_DIR, if it is set here,
+# goes into the env file as well: the bridge uses the config and the login that
+# `claude` uses in this shell.
 #
 # The instance name defaults to the directory name with underscores turned into
 # dashes (my_app -> my-app). Override it with --name.
@@ -88,9 +90,9 @@ dir="${dir:-$PWD}"
 # Checked before the path is resolved, as $(...) drops trailing newlines, and
 # after it, for what a symlink leads to. systemd would read such a name from the
 # env file as another one, or as further settings.
-check_name() {
+check_name() {  # $1 = path, $2 = what it is
     [[ "$1" != *[[:cntrl:]\\]* && "$1" != *[[:space:]] ]] \
-        || die "$(printf 'directory name %q has a control character, a backslash or a blank at the end, which the env file cannot hold' "$1")"
+        || die "$(printf '%s %q has a control character, a backslash or a blank at the end, which the env file cannot hold' "${2:-directory name}" "$1")"
 }
 check_name "$dir"
 resolved="$(cd "$dir" && pwd -P)" || die "cannot enter directory: $dir"
@@ -133,6 +135,15 @@ for f in "$ENV_DIR"/rc-*.env; do
         && die "$(basename "$f" .env | sed 's/^rc-//') already serves $dir — two servers in one directory archive each other's sessions"
 done
 
+# The unit does not see this shell's variables. Trust checked here in one config
+# and at the start in another would have the unit fail over and over, so the
+# variable goes into the env file. A relative path would mean something else there.
+config_dir="${CLAUDE_CONFIG_DIR:-}"
+if [[ -n "$config_dir" ]]; then
+    [[ "$config_dir" == /* ]] || die "CLAUDE_CONFIG_DIR must be an absolute path (got: $config_dir); set it so, or unset it for the default"
+    check_name "$config_dir" CLAUDE_CONFIG_DIR
+fi
+
 # Asked here as well as at the start: otherwise the instance would be enabled
 # and left failing over and over. claude-trust itself says what is wrong.
 trust_rc=0
@@ -174,6 +185,12 @@ WORKDIR=$dir
 RC_SPAWN=$spawn
 RC_CAPACITY=$capacity
 EOF
+if [[ -n "$config_dir" ]]; then
+    cat >> "$new_env" <<EOF
+# Where Claude Code keeps its config and login, from the shell this was run in.
+CLAUDE_CONFIG_DIR=$config_dir
+EOF
+fi
 if (( trust )); then
     cat >> "$new_env" <<EOF
 # Consent to mark WORKDIR as trusted: whatever its .claude/ holds (settings,
@@ -184,6 +201,7 @@ fi
 chmod "$env_mode" "$new_env"
 mv -fT "$new_env" "$target"
 echo "wrote $env_file"
+[[ -z "$config_dir" ]] || echo "the bridge uses the Claude Code config in $config_dir (CLAUDE_CONFIG_DIR of this shell)"
 
 systemctl --user daemon-reload
 
