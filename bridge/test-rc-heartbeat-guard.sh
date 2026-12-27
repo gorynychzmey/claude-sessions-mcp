@@ -8,10 +8,9 @@
 rm "$tmp/bin/sleep"; ln -s "$real_sleep" "$tmp/bin/sleep"   # the timing is the point here
 export RC_SILENCE_LIMIT=2
 
-# The guard finds the server as a child of its parent named exactly "claude",
-# so the fake must be an executable file called claude.
 cat > "$tmp/claude" <<'EOF'
 #!/bin/bash
+echo $$ > "${0%/*}/server.pid"
 frame() {  # $1 = capacity, $2 = session title (empty for none)
   printf '\e[7A\e[J·✔︎· Connected · proj · master\n'
   printf '    Capacity: %s/8 · New sessions will be created in the current directory\n' "$1"
@@ -37,6 +36,7 @@ case $SCENARIO in
   title_wedged) frame 1 "$TITLE"; sleep 30 ;;
   title_in_outage) frame 1 "S"; reconnecting 0s; frame 1 "$TITLE" | tail -n +2; sleep 30 ;;
   short_outage) frame 1 "S"; reconnecting 1s; sleep 0.3; frame 1 "S"; exit 0 ;;
+  stubborn) trap "" TERM; frame 1 "S"; for _ in {1..300}; do sleep 0.1; done ;;
   steady)  for _ in 1 2 3; do frame 1 "S"; sleep 0.3; done; exit 0 ;;
   back_line)  frame 1 "S"; reconnecting 0s; printf '[09:15:02] Reconnected after 1s\n'; sleep 5; exit 0 ;;
   back_frame) frame 1 "S"; reconnecting 0s; frame 1 "S"; sleep 5; exit 0 ;;
@@ -142,5 +142,52 @@ RC_KEYFRAME_EVERY=1h run steady
 check '[[ $(cat "$tmp/rc") == 0 ]] && grep -q "RC_KEYFRAME_EVERY.*using 3600" "$tmp/out"' "RC_KEYFRAME_EVERY='1h': default, and said so"
 RC_SILENCE_LIMIT=999999999 RC_OUTAGE_LIMIT=600 run steady
 check '[[ $(cat "$tmp/rc") == 0 ]] && ! grep -q "using" "$tmp/out"' "valid limits: nothing said"
+
+# 13. The server is found by what it does, writing to the guard, and not by its
+#     name: started through `env`, as an npm installation is, it is called
+#     after its interpreter.
+server_gone() { ! kill -0 "$(cat "$tmp/server.pid")" 2>/dev/null; }
+stop() { kill -KILL "$(cat "$1")" 2>/dev/null; }
+cp "$tmp/claude" "$tmp/claude.native"
+sed -i '1s|.*|#!/usr/bin/env bash|' "$tmp/claude"
+run wedged
+check '[[ $(cat "$tmp/rc") == 75 ]] && server_gone' "server under the name of its interpreter -> killed, exit 75"
+stop "$tmp/server.pid"
+cp "$tmp/claude.native" "$tmp/claude"
+
+# 14. Another claude below the same shell, as in a terminal, is not the server.
+run_beside() {
+  ( cd "$tmp" && SCENARIO=wedged timeout 20 bash -c 'set -o pipefail
+      ./other/claude > /dev/null 2>&1 & echo $! > other.pid
+      ./claude | "$0" test' "$here/rc-heartbeat-guard" ) > "$tmp/out" 2>&1
+  echo $? > "$tmp/rc"
+}
+mkdir "$tmp/other"; printf '#!/bin/bash\nfor _ in {1..150}; do sleep 0.1; done\n' > "$tmp/other/claude"; chmod +x "$tmp/other/claude"
+run_beside
+check 'server_gone && kill -0 "$(cat "$tmp/other.pid")"' "a claude that does not write to the guard is left alone"
+stop "$tmp/other.pid"; stop "$tmp/server.pid"
+
+# 15. A server that ignores SIGTERM still ends with the guard's own status.
+run stubborn
+check '[[ $(cat "$tmp/rc") == 75 ]] && server_gone' "server ignoring SIGTERM -> SIGKILL, exit 75"
+
+# 16. The server cannot be found: the shell would wait for it for ever, so the
+#     shell is ended, and with it the unit. 143 is SIGTERM; 124 would be the
+#     timeout of this test.
+mv "$tmp/bin/pgrep" "$tmp/pgrep"; printf '#!/bin/bash\nexit 1\n' > "$tmp/bin/pgrep"; chmod +x "$tmp/bin/pgrep"
+run wedged
+check '[[ $(cat "$tmp/rc") == 143 ]] && grep -q "ending the shell" "$tmp/out"' "server not found -> the unit's shell ends"
+stop "$tmp/server.pid"
+# ...but a parent that is not a shell, or not our parent any more, is never
+# signalled: a guard whose shell has died is inherited by the user manager.
+mkfifo "$tmp/pipe"
+( cd "$tmp"; exec 3<> pipe; timeout 15 "$here/rc-heartbeat-guard" test < pipe > out 2>&1; echo $? > rc )
+check '[[ $(cat "$tmp/rc") == 75 ]] && ! grep -q "ending the shell" "$tmp/out"' "a parent that is no shell is not signalled"
+( cd "$tmp"; exec 3<> pipe
+  bash -c '"$0" test < pipe > out 2>&1 & echo $! > guard.pid; sleep 1' "$here/rc-heartbeat-guard"
+  for _ in {1..80}; do kill -0 "$(cat guard.pid)" 2>/dev/null || break; sleep 0.1; done )
+check '! kill -0 "$(cat "$tmp/guard.pid")" 2>/dev/null && grep -q "no output" "$tmp/out" && ! grep -q "ending the shell" "$tmp/out"' \
+  "an orphaned guard signals nobody and ends"
+mv "$tmp/pgrep" "$tmp/bin/pgrep"
 
 exit $fail

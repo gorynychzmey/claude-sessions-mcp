@@ -80,7 +80,7 @@ seconds_setting RC_KEYFRAME_EVERY 3600 0; readonly KEYFRAME_EVERY=$SECONDS_SET
 # did nothing and the unit sat there dead -- a worse outcome than the wedge it
 # was meant to cure. Signalling just the server and then failing ourselves gives
 # the pipeline (with pipefail) a non-zero exit code, which systemd does treat as
-# a failure.
+# a failure. Only where that cannot work is the shell signalled, see end_shell.
 readonly EXIT_WEDGED=75
 
 readonly REPAINT=$'\e\[[0-9]+A\e\[J'
@@ -148,23 +148,51 @@ track_outage() {
 
 terminate_server() {  # $1 = reason, $2 = what is killed; never returns
     # The server is our sibling: both are children of the bash that systemd
-    # started as MainPID.
-    server=$(pgrep -P "$PPID" -x claude | head -1)
-    if [[ -z $server ]]; then
-        log "$1 and no server child of $PPID found; failing"
-        exit "$EXIT_WEDGED"
+    # started as MainPID. Which sibling is told by the pipe, not by the name: the
+    # server is the one whose stdout is our stdin. It is called "claude" only if
+    # that is the file that was executed; a script started through `env node`, as
+    # an npm installation has it, is called "node".
+    local pid server=()
+    for pid in $(pgrep -P "$PPID"); do
+        [[ $pid != "$$" && -p /proc/$$/fd/0 && /proc/$pid/fd/1 -ef /proc/$$/fd/0 ]] && server+=("$pid")
+    done
+    if (( ${#server[@]} )); then
+        log "$1, terminating ${2:-server} ${server[*]}"
+        kill -TERM "${server[@]}" 2>/dev/null
+        if ! gone 10 "${server[@]}"; then
+            log "server ${server[*]} ignored SIGTERM, sending SIGKILL"
+            kill -KILL "${server[@]}" 2>/dev/null
+            gone 5 "${server[@]}"
+        fi
+    else
+        log "$1, but no child of $PPID writes to this guard"
     fi
-    log "$1, terminating ${2:-server} $server"
-    kill -TERM "$server" 2>/dev/null
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$server" 2>/dev/null || break
+    end_shell
+    exit "$EXIT_WEDGED"
+}
+
+gone() {  # $1 = seconds to wait for, then pids; fails if one of them is still there
+    local left=$1; shift
+    while kill -0 "$@" 2>/dev/null; do
+        (( left-- > 0 )) || return 1
         sleep 1
     done
-    if kill -0 "$server" 2>/dev/null; then
-        log "server $server ignored SIGTERM, sending SIGKILL"
-        kill -KILL "$server" 2>/dev/null
-    fi
-    exit "$EXIT_WEDGED"
+}
+
+# Our exit status ends the unit only if the shell has nobody else to wait for.
+# Otherwise (a server that was not found, or that survived) it would wait for
+# ever and systemd would see nothing, so the shell is ended too. That SIGTERM is a
+# clean termination, see above, but Restart=always covers it, and systemd then
+# stops whatever is left of the unit. An interactive shell ignores it.
+end_shell() {
+    local key value parent=
+    [[ "$(pgrep -P "$PPID")" == "$$" ]] && return
+    # Only a shell that is our parent still, and never the user manager, which
+    # inherits a guard whose shell has died.
+    while read -r key value; do [[ $key == PPid: ]] && parent=$value; done < "/proc/$$/status"
+    [[ $parent == "$PPID" && "$(< "/proc/$PPID/comm")" == bash ]] || return
+    log "the unit would not end by itself, ending the shell $PPID"
+    kill -TERM "$PPID"
 }
 
 outage_check() {
