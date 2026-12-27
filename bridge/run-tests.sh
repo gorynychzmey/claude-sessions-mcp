@@ -8,6 +8,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 failed=()
 
 for script in "$here"/*; do
+    [[ -f "$script" ]] || continue
     [[ "$(head -c 2 "$script")" == '#!' || "$script" == *.sh ]] || continue
     bash -n "$script" || failed+=("bash -n $(basename "$script")")
 done

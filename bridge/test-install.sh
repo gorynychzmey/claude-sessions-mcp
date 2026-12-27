@@ -28,6 +28,9 @@ check '[[ "$(cat "$tmp/calls")" == "systemctl --user daemon-reload"$'"'\\n'"'"sy
   "daemon-reload and a look at the environment: nothing enabled, started or restarted"
 check 'grep -qi "next restart" "$tmp/out"' "says when running bridges take the new version"
 
+skill=.claude/skills/new-project/SKILL.md
+check 'cmp -s "$here/skills/new-project/SKILL.md" "$HOME/$skill"' "the skill for new projects is in place"
+
 # 3. A repeated run changes nothing and keeps no copies.
 before="$(snapshot "$HOME")"; install_bridge
 check '[[ $rc == 0 && "$(snapshot "$HOME")" == "$before" ]]' "repeated run changes nothing"

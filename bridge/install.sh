@@ -9,9 +9,9 @@
 #                           and leave systemctl alone
 #          --dry-run        say what would be done, change nothing
 #
-# Puts claude-rc@.service into ~/.config/systemd/user and the scripts into
-# ~/.local/bin, then runs `systemctl --user daemon-reload`. Never enables, starts
-# or restarts anything. Safe to run again; that is also how to update.
+# Puts claude-rc@.service into ~/.config/systemd/user, the scripts into
+# ~/.local/bin and a skill for Claude Code into ~/.claude/skills, then runs
+# `systemctl --user daemon-reload`. Never enables, starts or restarts anything. Safe to run again; that is also how to update.
 #
 # A file that this installer did not write (or that was edited since) and that
 # differs is copied to <file>.bak-<time> before it is replaced. What it did write
@@ -23,6 +23,7 @@ unset CDPATH    # with it, cd may enter another directory, and prints where it w
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UNIT="claude-rc@.service"
 SCRIPTS=(claude-rc-init claude-trust rc-anchor-archive rc-heartbeat-guard)
+SKILL="skills/new-project/SKILL.md"    # tells a session how to add a project
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 usage() { sed -n '/^# Usage:/,/^$/p' "$0" | sed 's/^# \?//'; exit 0; }
@@ -130,6 +131,7 @@ put() {  # $1 = new content, $2 = destination, $3 = mode
 }
 
 for script in "${SCRIPTS[@]}"; do put "$src/$script" "$bin_dir/$script" 755; done
+put "$src/$SKILL" "$home/.claude/$SKILL" 644
 put "$work/$UNIT" "$unit_file" 644
 (( dry )) || { mkdir -p "$(dirname "$manifest")"; cat "$work/manifest" > "$manifest"; }
 

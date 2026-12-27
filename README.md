@@ -230,8 +230,9 @@ bridge/install.sh            # --dry-run shows what it would do
 loginctl enable-linger       # to keep bridges running while you are logged out
 ```
 
-The installer puts the unit into `~/.config/systemd/user` and the scripts into
-`~/.local/bin`, and runs `daemon-reload`. It never enables, starts or restarts
+The installer puts the unit into `~/.config/systemd/user`, the scripts into
+`~/.local/bin` and the skill `new-project` into `~/.claude/skills`, and runs
+`daemon-reload`. It never enables, starts or restarts
 anything. A file it did not write itself and that differs is copied to
 `<file>.bak-<time>` first.
 
@@ -247,6 +248,12 @@ Write an `--env-dir` inside that home out in full, or as `'%h/...'`: your shell
 expands `~` to your own home.
 
 ### Add a project
+
+Ask Claude in any project on this machine: "start a new project for ...", or
+"connect this folder". The skill `new-project`, which the installer has put into
+`~/.claude/skills`, tells it what to do: it makes the directory, starts the bridge
+and gives you the link, and asks before it trusts a directory that has something
+in it. By hand:
 
 ```bash
 claude-rc-init ~/src/my_app             # instance "my-app"
