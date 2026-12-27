@@ -162,8 +162,8 @@ terminate_server() {  # $1 = reason, $2 = what is killed; never returns
         if ! gone 10 "${server[@]}"; then
             log "server ${server[*]} ignored SIGTERM, sending SIGKILL"
             kill -KILL "${server[@]}" 2>/dev/null
-            gone 5 "${server[@]}"
         fi
+        gone 5 "${server[@]}" && exit "$EXIT_WEDGED"
     else
         log "$1, but no child of $PPID writes to this guard"
     fi
@@ -180,7 +180,7 @@ gone() {  # $1 = seconds to wait for, then pids; fails if one of them is still t
 }
 
 # Our exit status ends the unit only if the shell has nobody else to wait for.
-# Otherwise (a server that was not found, or that survived) it would wait for
+# With a server that was not found, or that survived, it would wait for
 # ever and systemd would see nothing, so the shell is ended too. That SIGTERM is a
 # clean termination, see above, but Restart=always covers it, and systemd then
 # stops whatever is left of the unit. An interactive shell ignores it.

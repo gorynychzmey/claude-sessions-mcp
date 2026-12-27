@@ -165,6 +165,7 @@ run_beside() {
 mkdir "$tmp/other"; printf '#!/bin/bash\nfor _ in {1..150}; do sleep 0.1; done\n' > "$tmp/other/claude"; chmod +x "$tmp/other/claude"
 run_beside
 check 'server_gone && kill -0 "$(cat "$tmp/other.pid")"' "a claude that does not write to the guard is left alone"
+check '[[ $(cat "$tmp/rc") == 75 ]]' "...and the shell is not ended, as the server has gone"
 stop "$tmp/other.pid"; stop "$tmp/server.pid"
 
 # 15. A server that ignores SIGTERM still ends with the guard's own status.

@@ -99,7 +99,7 @@ check '[[ $rc == 0 ]] && grep -qx "RC_CAPACITY=3" "$env_file" && cmp -s "$env_fi
   "--force keeps a copy of the old file and names it"
 check 'cmp -s "$tmp/hardlink" "$tmp/env.before" && [[ "$(stat -c %a "$env_file")" == 640 && -z "$(find "$HOME/.config/claude-rc" -name ".rc-*")" ]]' \
   "...replaces it by a rename, mode kept, nothing left behind"
-init "$proj" --force
+init "$proj" --force --trust
 check '[[ $rc == 0 && $(backups) == 2 ]]' "...and a second copy does not overwrite the first"
 mv "$env_file" "$tmp/linked.env"; ln -s "$tmp/linked.env" "$env_file"; init "$proj" --force --capacity 4
 check '[[ $rc == 0 && -L "$env_file" ]] && grep -qx "RC_CAPACITY=4" "$tmp/linked.env"' "...and a symlinked env file stays linked"
@@ -163,7 +163,9 @@ check '[[ $rc == 0 ]] && grep -qxF "CLAUDE_CONFIG_DIR=$conf" "$env_file" && grep
 check 'unit_start' "...so the unit finds the trust where it was checked"
 printf '{}' > "$conf/.claude.json"; CLAUDE_CONFIG_DIR="$conf" init "$proj" --force --trust
 check '[[ $rc == 0 ]] && unit_start && grep -q my_app "$conf/.claude.json" && ! grep -q my_app "$HOME/.claude.json"' "...and grants it there"
-for value in "other conf" "~/conf" "$conf"$'\nRC_TRUST_WORKDIR=1' "$conf "; do
+init "$proj" --force --trust
+check '[[ $rc == 0 ]] && ! grep -q "^CLAUDE_CONFIG_DIR" "$env_file" && grep -qF "$conf" "$tmp/out"' "--force without the variable drops it, and says so"
+for value in "other conf" "~/conf" "$conf"$'\nRC_TRUST_WORKDIR=1' "$conf " "$conf"$'\xff'; do
     home_trusting "$proj"; install_bridge; CLAUDE_CONFIG_DIR="$value" init "$proj"
     check 'refused && grep -q "CLAUDE_CONFIG_DIR" "$tmp/out"' "CLAUDE_CONFIG_DIR refused: $(printf %q "$value")"
 done

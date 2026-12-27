@@ -93,6 +93,9 @@ dir="${dir:-$PWD}"
 check_name() {  # $1 = path, $2 = what it is
     [[ "$1" != *[[:cntrl:]\\]* && "$1" != *[[:space:]] ]] \
         || die "$(printf '%s %q has a control character, a backslash or a blank at the end, which the env file cannot hold' "${2:-directory name}" "$1")"
+    # One such value, and systemd refuses the whole file.
+    printf %s "$1" | iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1 \
+        || die "$(printf '%s %q is not valid UTF-8, which systemd wants the env file to be' "${2:-directory name}" "$1")"
 }
 check_name "$dir"
 resolved="$(cd "$dir" && pwd -P)" || die "cannot enter directory: $dir"
@@ -160,6 +163,9 @@ case $trust_rc in
     *) die "could not tell whether $dir is trusted, see above; nothing was written" ;;
 esac
 
+old_config_dir=""
+[[ ! -e "$env_file" ]] || old_config_dir="$(sed -n 's/^CLAUDE_CONFIG_DIR=//p' "$env_file" | tail -n 1)"
+
 mkdir -p "$ENV_DIR"
 env_mode="$(printf %o $(( 0666 & ~$(umask) )))"    # mktemp below makes it 600
 if [[ -e "$env_file" ]]; then
@@ -202,6 +208,8 @@ chmod "$env_mode" "$new_env"
 mv -fT "$new_env" "$target"
 echo "wrote $env_file"
 [[ -z "$config_dir" ]] || echo "the bridge uses the Claude Code config in $config_dir (CLAUDE_CONFIG_DIR of this shell)"
+[[ -z "$old_config_dir" || "$old_config_dir" == "$config_dir" ]] \
+    || echo "WARNING: the old file had CLAUDE_CONFIG_DIR=$old_config_dir; from its next start the bridge uses another config and login"
 
 systemctl --user daemon-reload
 

@@ -14,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 mkdir "$tmp/bin"
 for tool in awk basename bash cat chmod cmp cp cut date dirname env find git grep \
-            head id install jq ln ls mkdir mkfifo mktemp mv pgrep pwd python3 readlink rm \
+            head iconv id install jq ln ls mkdir mkfifo mktemp mv pgrep pwd python3 readlink rm \
             sed sha256sum sort stat tail timeout touch tr wc; do
     path="$(type -P "$tool")" || { echo "testlib: $tool is required" >&2; exit 1; }
     ln -s "$path" "$tmp/bin/$tool"
